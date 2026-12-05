@@ -13,7 +13,8 @@ import {
   publishTargets,
 } from "@/db/schema";
 import type Anthropic from "@anthropic-ai/sdk";
-import { createAnthropicClient, extractArticle } from "@/lib/anthropic";
+import { APIError } from "@anthropic-ai/sdk";
+import { SchemaValidationError, createAnthropicClient, extractArticle } from "@/lib/anthropic";
 import { articlePublicUrl, withLinkedInUtm, withPinterestUtm } from "@/lib/article-url";
 import { composeLinkedInPost } from "@/lib/linkedin-post";
 import { optionalEnvBool, optionalEnvInt, requireEnv } from "@/lib/env";
@@ -55,6 +56,29 @@ class NonRetryableJobError extends Error {}
 // reconnect click can wait indefinitely instead of exhausting
 // publish_post's normal backoff into failed_final.
 class HoldForReconnectError extends Error {}
+
+// Reclassifies an error from an Anthropic structured-tool call so the
+// job dispatcher's retry loop (markJobFailed's backoff) doesn't burn
+// its whole paid-API-call budget on an error that identical retries
+// can't fix:
+//   - SchemaValidationError (callStructuredTool already tried a cheap
+//     local repair + one corrective API-call retry, and the model
+//     still didn't produce valid input) — stop here instead of the
+//     job queue trying 3 more full generations.
+//   - A 400 from the Anthropic API itself (invalid request, or the
+//     account's credit balance is too low) — retrying the identical
+//     request will get the identical 400 every time.
+// Anything else (429 rate limit, 5xx, network/connection errors)
+// passes through unchanged for the job's normal retry/backoff policy.
+function rethrowIfUnretryableModelError(err: unknown): never {
+  if (err instanceof SchemaValidationError) {
+    throw new NonRetryableJobError(`Content generation failed schema validation: ${err.message}`);
+  }
+  if (err instanceof APIError && err.status === 400) {
+    throw new NonRetryableJobError(`Anthropic API rejected the request (400): ${err.message}`);
+  }
+  throw err;
+}
 
 // A content item's suggestedBoard matching this exact name (case-
 // sensitive, deliberately not fuzzy) is the one signal that tells the
@@ -202,14 +226,14 @@ async function runGenerateContent(job: Job) {
     searchIntent: extraction.searchIntent,
     keyTakeaways: extraction.keyTakeaways as string[],
     supportedClaims: extraction.supportedClaims as string[],
-  });
+  }).catch(rethrowIfUnretryableModelError);
 
   const flaggedClaimsByPost = await groundPosts(
     client,
     platform,
     posts,
     extraction.supportedClaims as string[],
-  );
+  ).catch(rethrowIfUnretryableModelError);
 
   // Spec 2: a forced repost must land on a different angle and opening
   // line than the post it's repeating — flagged for a reviewer to check

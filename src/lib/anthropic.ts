@@ -15,12 +15,61 @@ export function createAnthropicClient(apiKey: string) {
   return new Anthropic({ apiKey });
 }
 
+// Thrown when the model's tool call still fails schema validation after
+// the cheap local repair (normalizeInput) and one corrective retry —
+// see callStructuredTool below. A distinct class so a caller (the job
+// dispatcher) can tell "this will keep failing the same way" apart from
+// a transient API error and stop retrying instead of burning the job's
+// full retry budget in paid API calls on the same dead end.
+export class SchemaValidationError extends Error {}
+
+const RAW_INPUT_LOG_LIMIT = 2000;
+
+function truncateForLog(value: unknown): string {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text.length > RAW_INPUT_LOG_LIMIT ? `${text.slice(0, RAW_INPUT_LOG_LIMIT)}…(truncated)` : text;
+}
+
+// Never includes the API key, request headers, or anything from
+// `options.system`/`options.userContent` beyond what's already in the
+// model's own (truncated) tool input — nothing here is a secret.
+function logValidationFailure(toolName: string, rawInput: unknown, error: z.ZodError, attempt: number): void {
+  console.error(
+    JSON.stringify({
+      event: "structured_tool_validation_failed",
+      tool: toolName,
+      attempt,
+      issues: error.issues,
+      rawInput: truncateForLog(rawInput),
+    }),
+  );
+}
+
+function summarizeZodError(error: z.ZodError): string {
+  return error.issues.map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`).join("; ");
+}
+
 // Forces a single tool call and validates its input against `schema`,
 // shared by extraction, generation, and grounding — all of which need
 // "call this exact tool, then trust nothing until it's parsed."
 // normalizeInput runs before validation, for callers that need to
 // tolerate a specific known shape of model non-compliance rather than
-// reject it outright — see normalizeExtractionInput below.
+// reject it outright — see normalizeExtractionInput/
+// normalizeGeneratedPostsInput for examples.
+//
+// On a schema-validation failure (not a model/API error — those still
+// propagate immediately, unaffected, for the caller's normal retry
+// policy to handle), this makes at most one corrective retry: a second
+// API call with the original exchange plus a message describing
+// exactly what failed, asking the model to call the tool again
+// correctly. This exists because a job-level retry loop re-running the
+// whole job from scratch on a schema failure burns a full paid API call
+// per attempt (observed: LinkedIn generate_content jobs retrying 4
+// times, 4 calls, for a `posts` field the model returned as a string
+// instead of an array) — one in-context correction is far cheaper and
+// usually enough; if it still fails, SchemaValidationError lets the
+// caller stop immediately instead of exhausting the job's full retry
+// budget the same way.
 export async function callStructuredTool<T>(
   client: Anthropic,
   options: {
@@ -32,13 +81,28 @@ export async function callStructuredTool<T>(
     normalizeInput?: (input: unknown) => unknown;
   },
 ): Promise<T> {
+  return attemptStructuredTool(client, options, [{ role: "user", content: options.userContent }], 0);
+}
+
+async function attemptStructuredTool<T>(
+  client: Anthropic,
+  options: {
+    system: string;
+    tool: Anthropic.Tool;
+    schema: z.ZodType<T>;
+    maxTokens?: number;
+    normalizeInput?: (input: unknown) => unknown;
+  },
+  messages: Anthropic.MessageParam[],
+  attempt: number,
+): Promise<T> {
   const response = await client.messages.create({
     model: MODEL,
     max_tokens: options.maxTokens ?? 2048,
     system: options.system,
     tools: [options.tool],
     tool_choice: { type: "tool", name: options.tool.name },
-    messages: [{ role: "user", content: options.userContent }],
+    messages,
   });
 
   const toolUse = response.content.find((block) => block.type === "tool_use");
@@ -47,7 +111,29 @@ export async function callStructuredTool<T>(
   }
 
   const input = options.normalizeInput ? options.normalizeInput(toolUse.input) : toolUse.input;
-  return options.schema.parse(input);
+  const result = options.schema.safeParse(input);
+  if (result.success) {
+    return result.data;
+  }
+
+  logValidationFailure(options.tool.name, toolUse.input, result.error, attempt);
+
+  const MAX_CORRECTIVE_RETRIES = 1;
+  if (attempt >= MAX_CORRECTIVE_RETRIES) {
+    throw new SchemaValidationError(
+      `${options.tool.name}: model output failed schema validation after a corrective retry: ${summarizeZodError(result.error)}`,
+    );
+  }
+
+  const correctiveMessages: Anthropic.MessageParam[] = [
+    ...messages,
+    { role: "assistant", content: response.content },
+    {
+      role: "user",
+      content: `Your ${options.tool.name} call failed validation: ${summarizeZodError(result.error)}. Call ${options.tool.name} again, correcting this. Follow the schema's types exactly — for example, a field declared as an array must be an actual JSON array, never a string, never markdown, never a single object outside an array.`,
+    },
+  ];
+  return attemptStructuredTool(client, options, correctiveMessages, attempt + 1);
 }
 
 export const extractionSchema = z.object({
