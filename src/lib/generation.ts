@@ -76,6 +76,47 @@ function postsArraySchema(platform: Platform) {
   return z.object({ posts: z.array(POST_SCHEMA_BY_PLATFORM[platform]).min(1) });
 }
 
+// Despite the tool's input_schema declaring `posts` as an array, real
+// tool-use output has come back with `posts` as a JSON array
+// serialized to a string, a single post object (not wrapped in an
+// array), or a string with markdown code fences around otherwise-valid
+// JSON — observed in production against LinkedIn generation (and the
+// schema is identical for every platform, so Pinterest/Facebook/
+// Instagram are exposed to the same model behavior even though it's
+// only been seen on LinkedIn so far). Same "coerce rather than reject"
+// precedent as normalizeExtractionInput in ./anthropic.ts. Pure and
+// exported so it's unit-testable without a live model call.
+export function normalizeGeneratedPostsInput(input: unknown): unknown {
+  if (typeof input !== "object" || input === null) return input;
+  const obj = input as Record<string, unknown>;
+  const posts = obj.posts;
+
+  if (Array.isArray(posts)) return obj;
+
+  if (typeof posts === "string") {
+    const fenced = posts.trim().match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    const candidate = fenced ? fenced[1]! : posts;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      // Not valid JSON even after stripping fences — leave it as the
+      // original string; zod will reject it with a clear error rather
+      // than this function fabricating content it can't recover.
+      return obj;
+    }
+    if (Array.isArray(parsed)) return { ...obj, posts: parsed };
+    if (parsed && typeof parsed === "object") return { ...obj, posts: [parsed] };
+    return obj;
+  }
+
+  // A single post object returned directly as `posts` (not even
+  // string-wrapped) — wrap it rather than reject it.
+  if (posts && typeof posts === "object") return { ...obj, posts: [posts] };
+
+  return obj;
+}
+
 const PLATFORM_INSTRUCTIONS: Record<Platform, string> = {
   pinterest: `Generate exactly one Pinterest pin concept for this article.
 
@@ -194,7 +235,15 @@ function toolForPlatform(platform: Platform): Anthropic.Tool {
     description: `Records the generated ${platform} post(s).`,
     input_schema: {
       type: "object",
-      properties: { posts: { type: "array", items: { type: "object", ...item } } },
+      properties: {
+        posts: {
+          type: "array",
+          minItems: 1,
+          description:
+            "A JSON array of post objects, one per generated post. Always an actual array — never a JSON string, never markdown, never a single object outside an array.",
+          items: { type: "object", ...item },
+        },
+      },
       required: ["posts"],
     },
   };
@@ -221,18 +270,26 @@ export function capPostsToPlatformLimit<T>(platform: Platform, posts: T[]): T[] 
   return posts.slice(0, POSTS_PER_PLATFORM[platform]);
 }
 
+// Appended to every platform's system prompt — a plain-language
+// restatement of the posts array requirement already declared in
+// toolForPlatform's input_schema, since the model has been observed
+// ignoring that declared schema and returning `posts` as a string
+// anyway (see normalizeGeneratedPostsInput above).
+const POSTS_ARRAY_REMINDER = `\n\nWhen you call record_posts, "posts" must be an actual JSON array of post objects — never a JSON string, never markdown-fenced text, never a single object by itself.`;
+
 export async function generatePlatformContent(
   client: Anthropic,
   platform: Platform,
   articleTitle: string,
   extraction: Extraction,
 ): Promise<PlatformPost[]> {
-  const system = `${BRAND_CORE}\n\n${PLATFORM_INSTRUCTIONS[platform]}`;
+  const system = `${BRAND_CORE}\n\n${PLATFORM_INSTRUCTIONS[platform]}${POSTS_ARRAY_REMINDER}`;
   const result = await callStructuredTool(client, {
     system,
     userContent: buildArticleContext(articleTitle, extraction),
     tool: toolForPlatform(platform),
     schema: postsArraySchema(platform),
+    normalizeInput: normalizeGeneratedPostsInput,
     maxTokens: 2048,
   });
   return capPostsToPlatformLimit(platform, result.posts);

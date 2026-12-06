@@ -7,6 +7,7 @@ import {
   altTextResultSchema,
   capPostsToPlatformLimit,
   claimBearingText,
+  normalizeGeneratedPostsInput,
 } from "./generation";
 
 test("every platform maps to exactly one content type", () => {
@@ -147,4 +148,66 @@ test("claimBearingText combines caption and slides for instagram", () => {
     slides: ["Slide one", "Slide two"],
   });
   assert.equal(text, "Caption\nSlide one\nSlide two");
+});
+
+// normalizeGeneratedPostsInput — the bug observed in production
+// (2026-12-05, LinkedIn generate_content jobs): the model sometimes
+// returns `posts` as something other than a real JSON array despite
+// the tool's declared schema. Each case below is one of the shapes
+// seen or anticipated.
+const SAMPLE_LINKEDIN_POST = { postText: "Body text.", angle: "angle", cta: "Call to action" };
+
+test("normalizeGeneratedPostsInput leaves an already-correct array untouched", () => {
+  const input = { posts: [SAMPLE_LINKEDIN_POST] };
+  assert.deepEqual(normalizeGeneratedPostsInput(input), input);
+});
+
+test("normalizeGeneratedPostsInput parses a JSON-array-serialized-as-a-string posts field", () => {
+  const input = { posts: JSON.stringify([SAMPLE_LINKEDIN_POST]) };
+  const normalized = normalizeGeneratedPostsInput(input) as { posts: unknown };
+  assert.deepEqual(normalized.posts, [SAMPLE_LINKEDIN_POST]);
+});
+
+test("normalizeGeneratedPostsInput strips markdown code fences before parsing", () => {
+  const input = { posts: "```json\n" + JSON.stringify([SAMPLE_LINKEDIN_POST]) + "\n```" };
+  const normalized = normalizeGeneratedPostsInput(input) as { posts: unknown };
+  assert.deepEqual(normalized.posts, [SAMPLE_LINKEDIN_POST]);
+});
+
+test("normalizeGeneratedPostsInput strips a plain (unlabeled) code fence too", () => {
+  const input = { posts: "```\n" + JSON.stringify([SAMPLE_LINKEDIN_POST]) + "\n```" };
+  const normalized = normalizeGeneratedPostsInput(input) as { posts: unknown };
+  assert.deepEqual(normalized.posts, [SAMPLE_LINKEDIN_POST]);
+});
+
+test("normalizeGeneratedPostsInput wraps a single post object returned as a JSON string", () => {
+  const input = { posts: JSON.stringify(SAMPLE_LINKEDIN_POST) };
+  const normalized = normalizeGeneratedPostsInput(input) as { posts: unknown };
+  assert.deepEqual(normalized.posts, [SAMPLE_LINKEDIN_POST]);
+});
+
+test("normalizeGeneratedPostsInput wraps a single post object returned directly (not a string)", () => {
+  const input = { posts: SAMPLE_LINKEDIN_POST };
+  const normalized = normalizeGeneratedPostsInput(input) as { posts: unknown };
+  assert.deepEqual(normalized.posts, [SAMPLE_LINKEDIN_POST]);
+});
+
+test("normalizeGeneratedPostsInput leaves garbage (non-JSON) posts string untouched for zod to reject", () => {
+  const input = { posts: "this is not JSON at all {{{" };
+  const normalized = normalizeGeneratedPostsInput(input) as { posts: unknown };
+  assert.equal(normalized.posts, "this is not JSON at all {{{");
+});
+
+test("normalizeGeneratedPostsInput leaves a non-object input untouched", () => {
+  assert.equal(normalizeGeneratedPostsInput("plain string" as unknown), "plain string");
+  assert.equal(normalizeGeneratedPostsInput(null), null);
+});
+
+test("normalizeGeneratedPostsInput leaves posts as-is when the string parses to a non-object scalar", () => {
+  const input = { posts: JSON.stringify("just a string value") };
+  const normalized = normalizeGeneratedPostsInput(input) as { posts: unknown };
+  // JSON.parse("\"just a string value\"") => "just a string value", a
+  // plain string, not an object — nothing sensible to wrap, so this is
+  // left for the schema to reject with a clear error.
+  assert.equal(normalized.posts, input.posts);
 });
