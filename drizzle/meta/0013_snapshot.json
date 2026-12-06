@@ -1,6 +1,6 @@
 {
   "id": "dd4cad6d-5be0-470c-9ff9-647f5d0d4a4c",
-  "prevId": "f42ec82a-817b-425e-b562-c77d8a7cfa55",
+  "prevId": "ab3b664c-02ba-49bf-839b-8332842f217c",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -78,6 +78,62 @@
           "with": {}
         }
       },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.app_heartbeat": {
+      "name": "app_heartbeat",
+      "schema": "",
+      "columns": {
+        "app": {
+          "name": "app",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "last_run_at": {
+          "name": "last_run_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_post_at": {
+          "name": "last_post_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "posts_last_7d": {
+          "name": "posts_last_7d",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "queue_pending": {
+          "name": "queue_pending",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "queue_oldest_pending_at": {
+          "name": "queue_oldest_pending_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
