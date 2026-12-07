@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { findOrCreateBoard, sanitizeBoardName } from "./pinterest";
+import { findOrCreateBoard, getPinAnalytics, sanitizeBoardName } from "./pinterest";
 
 function jsonResponse(status: number, body: unknown): Response {
   return { ok: status >= 200 && status < 300, status, json: async () => body } as unknown as Response;
@@ -127,4 +127,46 @@ test("findOrCreateBoard fails with a clear message when the code-96 retry also f
     () => findOrCreateBoard("token", "A Board Name That Somehow Still Triggers Code 96 Anyway"),
     /Name should be less than 50 characters/,
   );
+});
+
+function pinAnalyticsFixture(): typeof fetch {
+  return (async (input: string | URL) => {
+    const url = input.toString();
+    if (url.includes("/analytics")) {
+      return jsonResponse(200, {
+        all: { summary_metrics: { IMPRESSION: 150, SAVE: 12, PIN_CLICK: 8, OUTBOUND_CLICK: 3 } },
+      });
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  }) as unknown as typeof fetch;
+}
+
+test("getPinAnalytics maps Pinterest's metric_types to the post_stats column names", async (t) => {
+  t.mock.method(globalThis, "fetch", pinAnalyticsFixture());
+  const metrics = await getPinAnalytics("token", "pin-1", "2026-11-01", "2026-12-01");
+  assert.deepEqual(metrics, { impressions: 150, saves: 12, clicks: 8, outboundClicks: 3 });
+});
+
+test("getPinAnalytics requests exactly the four documented metric_types", async (t) => {
+  let requestedUrl = "";
+  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+    requestedUrl = input.toString();
+    return jsonResponse(200, { all: { summary_metrics: {} } });
+  });
+  await getPinAnalytics("token", "pin-1", "2026-11-01", "2026-12-01");
+  const params = new URL(requestedUrl).searchParams;
+  assert.equal(params.get("metric_types"), "IMPRESSION,SAVE,PIN_CLICK,OUTBOUND_CLICK");
+  assert.equal(params.get("start_date"), "2026-11-01");
+  assert.equal(params.get("end_date"), "2026-12-01");
+});
+
+test("getPinAnalytics returns null for a metric missing from the response rather than 0 or undefined", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => jsonResponse(200, { all: { summary_metrics: { IMPRESSION: 10 } } }));
+  const metrics = await getPinAnalytics("token", "pin-1", "2026-11-01", "2026-12-01");
+  assert.deepEqual(metrics, { impressions: 10, saves: null, clicks: null, outboundClicks: null });
+});
+
+test("getPinAnalytics propagates a classified error on a non-2xx response instead of swallowing it", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => jsonResponse(403, { message: "Not authorized to access Pin" }));
+  await assert.rejects(() => getPinAnalytics("token", "pin-1", "2026-11-01", "2026-12-01"), /Not authorized to access Pin/);
 });

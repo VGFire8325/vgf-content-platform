@@ -1,4 +1,4 @@
-import { and, eq, inArray, lt } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import type { db as DbClient } from "@/db/client";
 import { contentItems, platformEnum, postStats, publishTargets } from "@/db/schema";
@@ -8,30 +8,36 @@ type Platform = (typeof platformEnum.enumValues)[number];
 
 // === GET /api/post-stats/pending ===
 
-export interface PendingPostStat {
-  publishTargetId: string;
-  platform: Platform;
-  externalPostUrl: string | null;
-  publishedAt: Date;
-  lastCapturedOn: string | null;
-}
-
-const PENDING_MIN_AGE_MS = 3 * 24 * 60 * 60 * 1000;
-const RECENT_CAPTURE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+export const MILESTONES = [
+  { name: "day_7" as const, days: 7 },
+  { name: "day_30" as const, days: 30 },
+];
+export type Milestone = (typeof MILESTONES)[number]["name"];
 
 function dateOnly(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
-// Published posts the capture routine should (re-)fetch stats for:
-// old enough that a platform's analytics have settled (>3 days since
-// publish) and not captured again too soon (skip anything captured
-// within the last 7 days, including a post never captured at all —
-// that one has no lastCapturedOn, so it's always included).
+export interface PendingPostStat {
+  publishTargetId: string;
+  platform: Platform;
+  externalPostUrl: string | null;
+  publishedAt: Date;
+  // Which fixed-age checkpoint is outstanding for this post — a post
+  // can appear twice (once per milestone) if both are outstanding at
+  // once, e.g. after several missed cron days.
+  milestone: Milestone;
+}
+
+// Published posts due for a day_7 or day_30 snapshot: for each
+// milestone independently, a post qualifies once it has reached that
+// age (never before — "reached", not "crossed within some window") and
+// has no post_stats row for that milestone yet. A missed cron day just
+// means the post stays pending until it's eventually captured — there
+// is no recapture window to fall outside of, unlike the old
+// time-since-last-capture design this replaced.
 export async function listPendingPostStats(db: DB, opts: { platform?: Platform | null; now?: Date } = {}): Promise<PendingPostStat[]> {
   const now = opts.now ?? new Date();
-  const publishedBefore = new Date(now.getTime() - PENDING_MIN_AGE_MS);
-  const recentCaptureCutoff = dateOnly(new Date(now.getTime() - RECENT_CAPTURE_WINDOW_MS));
 
   const rows = await db
     .select({
@@ -45,35 +51,36 @@ export async function listPendingPostStats(db: DB, opts: { platform?: Platform |
     .where(
       and(
         eq(publishTargets.status, "published"),
-        lt(publishTargets.publishedAt, publishedBefore),
         opts.platform ? eq(contentItems.platform, opts.platform) : undefined,
       ),
     );
 
-  if (rows.length === 0) return [];
+  const rowsWithPublishedAt = rows.filter((r): r is typeof r & { publishedAt: Date } => r.publishedAt !== null);
+  if (rowsWithPublishedAt.length === 0) return [];
 
-  const latestCaptures = await db
-    .select({ publishTargetId: postStats.publishTargetId, capturedOn: postStats.capturedOn })
+  const existing = await db
+    .select({ publishTargetId: postStats.publishTargetId, milestone: postStats.milestone })
     .from(postStats)
-    .where(inArray(postStats.publishTargetId, rows.map((r) => r.publishTargetId)));
+    .where(inArray(postStats.publishTargetId, rowsWithPublishedAt.map((r) => r.publishTargetId)));
 
-  const lastCapturedByTarget = new Map<string, string>();
-  for (const row of latestCaptures) {
-    const existing = lastCapturedByTarget.get(row.publishTargetId);
-    if (!existing || row.capturedOn > existing) {
-      lastCapturedByTarget.set(row.publishTargetId, row.capturedOn);
+  const captured = new Set(existing.map((e) => `${e.publishTargetId}:${e.milestone}`));
+
+  const pending: PendingPostStat[] = [];
+  for (const row of rowsWithPublishedAt) {
+    const ageMs = now.getTime() - row.publishedAt.getTime();
+    for (const milestone of MILESTONES) {
+      if (ageMs < milestone.days * 24 * 60 * 60 * 1000) continue; // never before reaching the milestone
+      if (captured.has(`${row.publishTargetId}:${milestone.name}`)) continue; // already captured
+      pending.push({
+        publishTargetId: row.publishTargetId,
+        platform: row.platform,
+        externalPostUrl: row.externalPostUrl,
+        publishedAt: row.publishedAt,
+        milestone: milestone.name,
+      });
     }
   }
-
-  return rows
-    .map((row) => ({
-      publishTargetId: row.publishTargetId,
-      platform: row.platform,
-      externalPostUrl: row.externalPostUrl,
-      publishedAt: row.publishedAt!,
-      lastCapturedOn: lastCapturedByTarget.get(row.publishTargetId) ?? null,
-    }))
-    .filter((row) => row.lastCapturedOn === null || row.lastCapturedOn < recentCaptureCutoff);
+  return pending;
 }
 
 // === POST /api/post-stats ===
@@ -84,6 +91,10 @@ export const postStatIngestRowSchema = z
   .object({
     publish_target_id: z.string().uuid().optional(),
     external_post_url: z.string().min(1).optional(),
+    milestone: z.enum(["day_7", "day_30"]),
+    // The post's real elapsed age in days at capture — see schema.ts's
+    // ageDays comment for why this isn't always exactly 7 or 30.
+    age_days: z.number().int().nonnegative(),
     impressions: nonNegativeIntOrNull,
     saves: nonNegativeIntOrNull,
     clicks: nonNegativeIntOrNull,
@@ -109,13 +120,15 @@ export interface IngestResult {
   rejected: { row: unknown; reason: string }[];
 }
 
-// Upserts on (publish_target_id, captured_on) — the unique index added
-// in migration 0014 — so a re-run of the same day's capture (the
-// Chrome routine retried, or someone reran it by hand) corrects that
-// day's numbers in place rather than piling up duplicate snapshots.
-// Processes rows one at a time (not a single bulk statement) so each
-// row can be individually validated/rejected and counted as inserted
-// vs. updated, which a single ON CONFLICT statement can't distinguish.
+// Upserts on (publish_target_id, milestone) — the unique index added
+// in migration 0017, replacing 0014's (publish_target_id, captured_on)
+// — so a re-run of the same milestone (a retry, or someone rerunning
+// it by hand) corrects that milestone's numbers in place rather than
+// piling up duplicate snapshots, and a post can never end up with two
+// day_7 rows. Processes rows one at a time (not a single bulk
+// statement) so each row can be individually validated/rejected and
+// counted as inserted vs. updated, which a single ON CONFLICT
+// statement can't distinguish.
 export async function ingestPostStats(db: DB, body: unknown): Promise<IngestResult> {
   const result: IngestResult = { inserted: 0, updated: 0, rejected: [] };
 
@@ -150,11 +163,12 @@ export async function ingestPostStats(db: DB, body: unknown): Promise<IngestResu
       continue;
     }
 
-    const capturedOn = row.captured_on ?? dateOnly(new Date());
     const values = {
       publishTargetId: target.id,
       platform: target.platform,
       externalPostId: target.externalPostId ?? "",
+      milestone: row.milestone,
+      ageDays: row.age_days,
       impressions: row.impressions ?? null,
       saves: row.saves ?? null,
       clicks: row.clicks ?? null,
@@ -163,14 +177,14 @@ export async function ingestPostStats(db: DB, body: unknown): Promise<IngestResu
       comments: row.comments ?? null,
       reposts: row.reposts ?? null,
       engagements: row.engagements ?? null,
-      capturedOn,
+      capturedOn: row.captured_on ?? dateOnly(new Date()),
       fetchedAt: new Date(),
     };
 
     const [existing] = await db
       .select({ id: postStats.id })
       .from(postStats)
-      .where(and(eq(postStats.publishTargetId, target.id), eq(postStats.capturedOn, capturedOn)))
+      .where(and(eq(postStats.publishTargetId, target.id), eq(postStats.milestone, row.milestone)))
       .limit(1);
 
     if (existing) {

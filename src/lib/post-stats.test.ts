@@ -1,8 +1,8 @@
 // Validation and auth checks run unconditionally (pure functions, no
-// DB). The upsert/idempotency/pending-window behavior needs a real
-// Postgres and is gated behind POST_STATS_TEST_DATABASE_URL, same
-// convention as src/lib/orders/orders-db.test.ts — see README "Results
-// ingest" for how to run it.
+// DB). The upsert/milestone-pending behavior needs a real Postgres and
+// is gated behind POST_STATS_TEST_DATABASE_URL, same convention as
+// src/lib/orders/orders-db.test.ts — see README "Results ingest" for
+// how to run it.
 import { after, before, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { isAuthorizedStatsIngestRequest, postStatIngestRowSchema } from "./post-stats";
@@ -10,6 +10,8 @@ import { isAuthorizedStatsIngestRequest, postStatIngestRowSchema } from "./post-
 test("postStatIngestRowSchema accepts a row identified by publish_target_id", () => {
   const result = postStatIngestRowSchema.safeParse({
     publish_target_id: "11111111-1111-1111-1111-111111111111",
+    milestone: "day_7",
+    age_days: 7,
     impressions: 500,
     saves: 12,
     clicks: 3,
@@ -20,19 +22,61 @@ test("postStatIngestRowSchema accepts a row identified by publish_target_id", ()
 test("postStatIngestRowSchema accepts a row identified by external_post_url", () => {
   const result = postStatIngestRowSchema.safeParse({
     external_post_url: "https://www.pinterest.com/pin/123/",
+    milestone: "day_30",
+    age_days: 30,
     impressions: 100,
   });
   assert.equal(result.success, true);
 });
 
 test("postStatIngestRowSchema rejects a row with neither identifier", () => {
-  const result = postStatIngestRowSchema.safeParse({ impressions: 100 });
+  const result = postStatIngestRowSchema.safeParse({ milestone: "day_7", age_days: 7, impressions: 100 });
   assert.equal(result.success, false);
+});
+
+test("postStatIngestRowSchema rejects a missing milestone", () => {
+  const result = postStatIngestRowSchema.safeParse({
+    publish_target_id: "11111111-1111-1111-1111-111111111111",
+    age_days: 7,
+    impressions: 100,
+  });
+  assert.equal(result.success, false);
+});
+
+test("postStatIngestRowSchema rejects a milestone outside day_7/day_30", () => {
+  const result = postStatIngestRowSchema.safeParse({
+    publish_target_id: "11111111-1111-1111-1111-111111111111",
+    milestone: "day_14",
+    age_days: 14,
+    impressions: 100,
+  });
+  assert.equal(result.success, false);
+});
+
+test("postStatIngestRowSchema rejects a missing age_days", () => {
+  const result = postStatIngestRowSchema.safeParse({
+    publish_target_id: "11111111-1111-1111-1111-111111111111",
+    milestone: "day_7",
+    impressions: 100,
+  });
+  assert.equal(result.success, false);
+});
+
+test("postStatIngestRowSchema accepts age_days greater than the milestone (a late, caught-up capture)", () => {
+  const result = postStatIngestRowSchema.safeParse({
+    publish_target_id: "11111111-1111-1111-1111-111111111111",
+    milestone: "day_7",
+    age_days: 11,
+    impressions: 100,
+  });
+  assert.equal(result.success, true);
 });
 
 test("postStatIngestRowSchema rejects a negative metric", () => {
   const result = postStatIngestRowSchema.safeParse({
     publish_target_id: "11111111-1111-1111-1111-111111111111",
+    milestone: "day_7",
+    age_days: 7,
     impressions: -5,
   });
   assert.equal(result.success, false);
@@ -41,6 +85,8 @@ test("postStatIngestRowSchema rejects a negative metric", () => {
 test("postStatIngestRowSchema allows an explicit null for a metric the platform didn't report", () => {
   const result = postStatIngestRowSchema.safeParse({
     publish_target_id: "11111111-1111-1111-1111-111111111111",
+    milestone: "day_7",
+    age_days: 7,
     reactions: null,
     impressions: 40,
   });
@@ -50,6 +96,8 @@ test("postStatIngestRowSchema allows an explicit null for a metric the platform 
 test("postStatIngestRowSchema rejects a malformed captured_on", () => {
   const result = postStatIngestRowSchema.safeParse({
     publish_target_id: "11111111-1111-1111-1111-111111111111",
+    milestone: "day_7",
+    age_days: 7,
     captured_on: "11/04/2026",
   });
   assert.equal(result.success, false);
@@ -185,62 +233,89 @@ describe("post-stats (database)", { skip: TEST_DB ? false : "set POST_STATS_TEST
     return target!;
   }
 
-  test("listPendingPostStats includes a published post older than 3 days with no prior capture", async () => {
+  test("listPendingPostStats excludes a post that hasn't reached day 7 yet", async () => {
     const { db, postStats } = mod;
     const now = new Date("2026-11-10T00:00:00Z");
-    const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-11-05T00:00:00Z") });
-
-    const pending = await postStats.listPendingPostStats(db, { now });
-    assert.deepEqual(
-      pending.map((p) => p.publishTargetId),
-      [target.id],
-    );
-    assert.equal(pending[0]!.lastCapturedOn, null);
-  });
-
-  test("listPendingPostStats excludes a post published less than 3 days ago", async () => {
-    const { db, postStats } = mod;
-    const now = new Date("2026-11-10T00:00:00Z");
-    await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-11-09T00:00:00Z") });
+    await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-11-05T00:00:00Z") }); // 5 days old
 
     const pending = await postStats.listPendingPostStats(db, { now });
     assert.deepEqual(pending, []);
   });
 
-  test("listPendingPostStats excludes a post captured within the last 7 days", async () => {
+  test("listPendingPostStats includes a day_7-only candidate for a post that just reached 7 days with no captures", async () => {
+    const { db, postStats } = mod;
+    const now = new Date("2026-11-10T00:00:00Z");
+    const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-11-03T00:00:00Z") }); // exactly 7 days old
+
+    const pending = await postStats.listPendingPostStats(db, { now });
+    assert.deepEqual(pending, [
+      { publishTargetId: target.id, platform: "pinterest", externalPostUrl: "https://example.com/post/1", publishedAt: new Date("2026-11-03T00:00:00Z"), milestone: "day_7" },
+    ]);
+  });
+
+  test("listPendingPostStats includes both day_7 and day_30 for a post older than 30 days that's never been captured", async () => {
+    const { db, postStats } = mod;
+    const now = new Date("2026-11-10T00:00:00Z");
+    const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-09-01T00:00:00Z") }); // well past both
+
+    const pending = await postStats.listPendingPostStats(db, { now });
+    assert.deepEqual(
+      pending.map((p) => p.milestone).sort(),
+      ["day_30", "day_7"],
+    );
+    assert.ok(pending.every((p) => p.publishTargetId === target.id));
+  });
+
+  test("listPendingPostStats never includes day_30 before a post actually reaches 30 days, even once day_7 is captured", async () => {
     const { db, schema, postStats } = mod;
     const now = new Date("2026-11-10T00:00:00Z");
-    const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-10-20T00:00:00Z") });
+    const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-10-25T00:00:00Z") }); // 16 days old
     await db.insert(schema.postStats).values({
       publishTargetId: target.id,
       platform: "pinterest",
       externalPostId: target.externalPostId!,
-      capturedOn: "2026-11-06", // 4 days before `now` — within the 7-day window
+      milestone: "day_7",
+      ageDays: 7,
+      capturedOn: "2026-11-01",
       impressions: 10,
     });
 
     const pending = await postStats.listPendingPostStats(db, { now });
-    assert.deepEqual(pending, []);
+    assert.deepEqual(pending, [], "day_7 is already captured and day_30 hasn't been reached yet");
   });
 
-  test("listPendingPostStats includes a post captured more than 7 days ago", async () => {
+  test("listPendingPostStats includes day_30 once reached, even though day_7 was already captured", async () => {
     const { db, schema, postStats } = mod;
     const now = new Date("2026-11-10T00:00:00Z");
-    const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-10-01T00:00:00Z") });
+    const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-10-10T00:00:00Z") }); // 31 days old
     await db.insert(schema.postStats).values({
       publishTargetId: target.id,
       platform: "pinterest",
       externalPostId: target.externalPostId!,
-      capturedOn: "2026-10-20", // 21 days before `now`
+      milestone: "day_7",
+      ageDays: 7,
+      capturedOn: "2026-10-17",
       impressions: 10,
     });
 
     const pending = await postStats.listPendingPostStats(db, { now });
     assert.deepEqual(
-      pending.map((p) => p.publishTargetId),
-      [target.id],
+      pending.map((p) => ({ publishTargetId: p.publishTargetId, milestone: p.milestone })),
+      [{ publishTargetId: target.id, milestone: "day_30" }],
     );
-    assert.equal(pending[0]!.lastCapturedOn, "2026-10-20");
+  });
+
+  test("listPendingPostStats excludes a post with both milestones already captured", async () => {
+    const { db, schema, postStats } = mod;
+    const now = new Date("2026-11-10T00:00:00Z");
+    const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-09-01T00:00:00Z") });
+    await db.insert(schema.postStats).values([
+      { publishTargetId: target.id, platform: "pinterest", externalPostId: target.externalPostId!, milestone: "day_7", ageDays: 7, capturedOn: "2026-09-08", impressions: 10 },
+      { publishTargetId: target.id, platform: "pinterest", externalPostId: target.externalPostId!, milestone: "day_30", ageDays: 30, capturedOn: "2026-10-01", impressions: 20 },
+    ]);
+
+    const pending = await postStats.listPendingPostStats(db, { now });
+    assert.deepEqual(pending, []);
   });
 
   test("listPendingPostStats filters by platform", async () => {
@@ -250,10 +325,8 @@ describe("post-stats (database)", { skip: TEST_DB ? false : "set POST_STATS_TEST
     await publishedTarget({ platform: "linkedin", publishedAt: new Date("2026-10-01T00:00:00Z") });
 
     const pending = await postStats.listPendingPostStats(db, { now, platform: "pinterest" });
-    assert.deepEqual(
-      pending.map((p) => p.publishTargetId),
-      [pin.id],
-    );
+    assert.ok(pending.every((p) => p.publishTargetId === pin.id));
+    assert.ok(pending.length > 0);
   });
 
   test("ingestPostStats inserts a new row for a target identified by publish_target_id", async () => {
@@ -261,14 +334,16 @@ describe("post-stats (database)", { skip: TEST_DB ? false : "set POST_STATS_TEST
     const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-10-01T00:00:00Z") });
 
     const result = await postStats.ingestPostStats(db, [
-      { publish_target_id: target.id, impressions: 500, saves: 20, clicks: 8, outbound_clicks: 3, captured_on: "2026-11-05" },
+      { publish_target_id: target.id, milestone: "day_7", age_days: 7, impressions: 500, saves: 20, clicks: 8, outbound_clicks: 3, captured_on: "2026-10-08" },
     ]);
     assert.deepEqual(result, { inserted: 1, updated: 0, rejected: [] });
 
     const [row] = await db.select().from(schema.postStats).where(eq(schema.postStats.publishTargetId, target.id));
     assert.equal(row!.impressions, 500);
     assert.equal(row!.outboundClicks, 3);
-    assert.equal(row!.capturedOn, "2026-11-05");
+    assert.equal(row!.milestone, "day_7");
+    assert.equal(row!.ageDays, 7);
+    assert.equal(row!.capturedOn, "2026-10-08");
   });
 
   test("ingestPostStats resolves a target by external_post_url", async () => {
@@ -280,40 +355,38 @@ describe("post-stats (database)", { skip: TEST_DB ? false : "set POST_STATS_TEST
     });
 
     const result = await postStats.ingestPostStats(db, [
-      { external_post_url: "https://www.linkedin.com/feed/update/urn:li:share:999/", reactions: 10, comments: 2, reposts: 1 },
+      { external_post_url: "https://www.linkedin.com/feed/update/urn:li:share:999/", milestone: "day_7", age_days: 7, reactions: 10, comments: 2, reposts: 1 },
     ]);
     assert.deepEqual(result, { inserted: 1, updated: 0, rejected: [] });
     void target;
   });
 
-  test("ingestPostStats upserts on (publish_target_id, captured_on) — a second capture the same day updates, not duplicates", async () => {
+  test("ingestPostStats upserts on (publish_target_id, milestone) — a re-run for the same milestone updates, not duplicates", async () => {
     const { db, schema, postStats, eq } = mod;
     const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-10-01T00:00:00Z") });
 
-    const first = await postStats.ingestPostStats(db, [
-      { publish_target_id: target.id, impressions: 100, captured_on: "2026-11-05" },
-    ]);
+    const first = await postStats.ingestPostStats(db, [{ publish_target_id: target.id, milestone: "day_7", age_days: 7, impressions: 100 }]);
     assert.deepEqual(first, { inserted: 1, updated: 0, rejected: [] });
 
-    const second = await postStats.ingestPostStats(db, [
-      { publish_target_id: target.id, impressions: 250, captured_on: "2026-11-05" },
-    ]);
+    const second = await postStats.ingestPostStats(db, [{ publish_target_id: target.id, milestone: "day_7", age_days: 9, impressions: 250 }]);
     assert.deepEqual(second, { inserted: 0, updated: 1, rejected: [] });
 
     const rows = await db.select().from(schema.postStats).where(eq(schema.postStats.publishTargetId, target.id));
-    assert.equal(rows.length, 1, "no duplicate row for the same (publish_target_id, captured_on)");
+    assert.equal(rows.length, 1, "no duplicate row for the same (publish_target_id, milestone)");
     assert.equal(rows[0]!.impressions, 250);
+    assert.equal(rows[0]!.ageDays, 9, "a re-run updates ageDays too, not just the metrics");
   });
 
-  test("ingestPostStats keeps a different day's capture as its own history row", async () => {
+  test("ingestPostStats keeps day_7 and day_30 as separate rows for the same post", async () => {
     const { db, schema, postStats, eq } = mod;
     const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-10-01T00:00:00Z") });
 
-    await postStats.ingestPostStats(db, [{ publish_target_id: target.id, impressions: 100, captured_on: "2026-11-04" }]);
-    await postStats.ingestPostStats(db, [{ publish_target_id: target.id, impressions: 150, captured_on: "2026-11-05" }]);
+    await postStats.ingestPostStats(db, [{ publish_target_id: target.id, milestone: "day_7", age_days: 7, impressions: 100 }]);
+    await postStats.ingestPostStats(db, [{ publish_target_id: target.id, milestone: "day_30", age_days: 30, impressions: 400 }]);
 
     const rows = await db.select().from(schema.postStats).where(eq(schema.postStats.publishTargetId, target.id));
     assert.equal(rows.length, 2);
+    assert.deepEqual(rows.map((r) => r.milestone).sort(), ["day_30", "day_7"]);
   });
 
   test("ingestPostStats rejects an unknown publish_target_id with a reason, without touching other rows in the batch", async () => {
@@ -321,8 +394,8 @@ describe("post-stats (database)", { skip: TEST_DB ? false : "set POST_STATS_TEST
     const target = await publishedTarget({ platform: "pinterest", publishedAt: new Date("2026-10-01T00:00:00Z") });
 
     const result = await postStats.ingestPostStats(db, [
-      { publish_target_id: target.id, impressions: 100, captured_on: "2026-11-05" },
-      { publish_target_id: "99999999-9999-9999-9999-999999999999", impressions: 1 },
+      { publish_target_id: target.id, milestone: "day_7", age_days: 7, impressions: 100 },
+      { publish_target_id: "99999999-9999-9999-9999-999999999999", milestone: "day_7", age_days: 7, impressions: 1 },
     ]);
     assert.equal(result.inserted, 1);
     assert.equal(result.rejected.length, 1);

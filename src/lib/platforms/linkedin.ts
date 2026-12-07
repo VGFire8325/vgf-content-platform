@@ -237,3 +237,59 @@ export async function createOrganizationPost(
   }
   return { id, url: `https://www.linkedin.com/feed/update/${id}/` };
 }
+
+// Per-post engagement for the monthly social-performance review
+// (src/lib/post-stats-capture.ts) — the Organization Share Statistics
+// API, queried for one specific share (shareUrn is exactly the id
+// createOrganizationPost returns and persists as publishTargets.
+// externalPostId, e.g. "urn:li:share:712...", so no extra lookup is
+// needed to call this). Requires rw_organization_admin, already part
+// of LINKEDIN_SCOPES above — no new scope/reconnect needed.
+//
+// Caveat (unverified in this environment, same proxy block as the rest
+// of this file): LinkedIn developer reports describe the shares[]
+// single-post form of this query occasionally 403ing even with full
+// permissions granted, for reasons not resolved in public LinkedIn
+// documentation. If that happens here, it surfaces as a normal
+// PlatformAuthError for this one post — captureOneMetrics
+// (post-stats-capture.ts) catches it and keeps going — but a
+// consistent 403 across every LinkedIn post would mean this call needs
+// a different access tier; see that file's top-of-module comment
+// before building a scraping fallback for it.
+export interface LinkedInShareStatistics {
+  impressions: number | null;
+  clicks: number | null;
+  reactions: number | null;
+  comments: number | null;
+  reposts: number | null;
+}
+
+interface ShareStatisticsResponse {
+  elements: { totalShareStatistics?: Record<string, number> }[];
+}
+
+function shareStatOrNull(stats: Record<string, number>, key: string): number | null {
+  const value = stats[key];
+  return typeof value === "number" ? value : null;
+}
+
+export async function getOrganizationShareStatistics(
+  accessToken: string,
+  organizationUrn: string,
+  shareUrn: string,
+): Promise<LinkedInShareStatistics> {
+  const params = new URLSearchParams();
+  params.set("q", "organizationalEntity");
+  params.set("organizationalEntity", organizationUrn);
+  params.set("shares[0]", shareUrn);
+  const response = await linkedInApiRequest(accessToken, `/organizationalEntityShareStatistics?${params}`);
+  const { elements } = (await response.json()) as ShareStatisticsResponse;
+  const stats = elements[0]?.totalShareStatistics ?? {};
+  return {
+    impressions: shareStatOrNull(stats, "impressionCount"),
+    clicks: shareStatOrNull(stats, "clickCount"),
+    reactions: shareStatOrNull(stats, "likeCount"),
+    comments: shareStatOrNull(stats, "commentCount"),
+    reposts: shareStatOrNull(stats, "shareCount"),
+  };
+}

@@ -15,6 +15,10 @@
     {
       "path": "/api/cron/refresh-connections",
       "schedule": "17 3 * * *"
+    },
+    {
+      "path": "/api/cron/capture-post-stats",
+      "schedule": "43 5 * * *"
     }
   ]
 }

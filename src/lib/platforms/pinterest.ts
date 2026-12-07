@@ -194,3 +194,55 @@ export async function createPin(accessToken: string, input: CreatePinInput): Pro
   });
   return { id: result.id, url: `https://www.pinterest.com/pin/${result.id}/` };
 }
+
+// Pin analytics for the monthly social-performance review
+// (src/lib/post-stats-capture.ts). Only the four metric types with
+// strong, multiply-corroborated documentation (impressions, saves,
+// pin clicks, outbound clicks — see that file's header comment) are
+// requested; Pinterest's organic Pin analytics is documented as
+// available on both Trial and Standard access, unlike pin creation, so
+// this should work on the same token already used to publish. Like the
+// rest of this file, the exact response shape (the `all.summary_metrics`
+// wrapper below) is not verified against a live call in this
+// environment (outbound proxy blocks api.pinterest.com) — confirm it
+// on the first real capture run and adjust here if Pinterest's actual
+// response is shaped differently.
+const PIN_ANALYTICS_METRIC_TYPES = ["IMPRESSION", "SAVE", "PIN_CLICK", "OUTBOUND_CLICK"] as const;
+
+export interface PinAnalyticsMetrics {
+  impressions: number | null;
+  saves: number | null;
+  clicks: number | null;
+  outboundClicks: number | null;
+}
+
+interface PinAnalyticsResponse {
+  all?: { summary_metrics?: Record<string, number> };
+}
+
+function metricOrNull(summary: Record<string, number>, key: string): number | null {
+  const value = summary[key];
+  return typeof value === "number" ? value : null;
+}
+
+// startDate/endDate are "YYYY-MM-DD"; callers pass [publish date, today]
+// for a lifetime-to-date snapshot (matching how every other post_stats
+// row is a cumulative-as-of-capture snapshot, not a delta). If
+// Pinterest rejects a long range, that surfaces as a normal
+// PlatformValidationError for this one pin — the caller (captureOneMetrics
+// in post-stats-capture.ts) catches it per-post and keeps going.
+export async function getPinAnalytics(accessToken: string, pinId: string, startDate: string, endDate: string): Promise<PinAnalyticsMetrics> {
+  const params = new URLSearchParams({
+    start_date: startDate,
+    end_date: endDate,
+    metric_types: PIN_ANALYTICS_METRIC_TYPES.join(","),
+  });
+  const response = await pinterestApiRequest<PinAnalyticsResponse>(accessToken, `/pins/${pinId}/analytics?${params}`);
+  const summary = response.all?.summary_metrics ?? {};
+  return {
+    impressions: metricOrNull(summary, "IMPRESSION"),
+    saves: metricOrNull(summary, "SAVE"),
+    clicks: metricOrNull(summary, "PIN_CLICK"),
+    outboundClicks: metricOrNull(summary, "OUTBOUND_CLICK"),
+  };
+}
