@@ -245,17 +245,6 @@ export async function createOrganizationPost(
 // externalPostId, e.g. "urn:li:share:712...", so no extra lookup is
 // needed to call this). Requires rw_organization_admin, already part
 // of LINKEDIN_SCOPES above — no new scope/reconnect needed.
-//
-// Caveat (unverified in this environment, same proxy block as the rest
-// of this file): LinkedIn developer reports describe the shares[]
-// single-post form of this query occasionally 403ing even with full
-// permissions granted, for reasons not resolved in public LinkedIn
-// documentation. If that happens here, it surfaces as a normal
-// PlatformAuthError for this one post — captureOneMetrics
-// (post-stats-capture.ts) catches it and keeps going — but a
-// consistent 403 across every LinkedIn post would mean this call needs
-// a different access tier; see that file's top-of-module comment
-// before building a scraping fallback for it.
 export interface LinkedInShareStatistics {
   impressions: number | null;
   clicks: number | null;
@@ -273,16 +262,30 @@ function shareStatOrNull(stats: Record<string, number>, key: string): number | n
   return typeof value === "number" ? value : null;
 }
 
+// Rest.li protocol 2.0 (declared on every call via the
+// X-Restli-Protocol-Version header below) represents a list parameter
+// as `shares=List(<value>)`, not the old 1.0 bracket-index form
+// `shares[0]=<value>` — the two aren't interchangeable under a 2.0
+// header. Sending the 1.0 form is exactly what broke every single
+// LinkedIn post-stats capture on first production use (2026-12-07):
+// LinkedIn rejected it with `QUERY_PARAM_NOT_ALLOWED` on fieldPath
+// "shares[0]" — it isn't a recognized parameter at all under 2.0
+// parsing, auth and scopes were never the issue. Confirmed live (not
+// just from docs): List(...)'s parentheses and comma must stay literal
+// — only the value(s) inside are percent-encoded — a URL-encoded
+// `List%28...%29` is rejected the same way.
+function shareStatisticsQuery(organizationUrn: string, shareUrn: string): string {
+  const params = new URLSearchParams({ q: "organizationalEntity", organizationalEntity: organizationUrn });
+  return `${params.toString()}&shares=List(${encodeURIComponent(shareUrn)})`;
+}
+
 export async function getOrganizationShareStatistics(
   accessToken: string,
   organizationUrn: string,
   shareUrn: string,
 ): Promise<LinkedInShareStatistics> {
-  const params = new URLSearchParams();
-  params.set("q", "organizationalEntity");
-  params.set("organizationalEntity", organizationUrn);
-  params.set("shares[0]", shareUrn);
-  const response = await linkedInApiRequest(accessToken, `/organizationalEntityShareStatistics?${params}`);
+  const query = shareStatisticsQuery(organizationUrn, shareUrn);
+  const response = await linkedInApiRequest(accessToken, `/organizationalEntityShareStatistics?${query}`);
   const { elements } = (await response.json()) as ShareStatisticsResponse;
   const stats = elements[0]?.totalShareStatistics ?? {};
   return {

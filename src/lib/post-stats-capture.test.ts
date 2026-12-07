@@ -183,11 +183,55 @@ test("runPostStatsCapture keeps going after one post's platform call fails, and 
 
   assert.equal(result.attempted, 2);
   assert.equal(result.milestonesCaptured, 1, "the failing post contributes zero rows despite having two outstanding milestones");
-  assert.equal(result.failures.length, 1, "one failure entry for the post, not one per outstanding milestone");
-  assert.equal(result.failures[0]!.publishTargetId, "fails");
+  assert.equal(result.failures.length, 1, "one failure group for the post, not one per outstanding milestone");
+  assert.equal(result.failures[0]!.count, 1);
+  assert.deepEqual(result.failures[0]!.samplePublishTargetIds, ["fails"]);
   assert.match(result.failures[0]!.reason, /Not authorized/);
   assert.equal(errorLogs.length, 1, "exactly one log line for the failing post in this run");
   assert.deepEqual(postedBody, [{ publish_target_id: "ok", milestone: "day_7", age_days: 7, impressions: 9, saves: null, clicks: null, outbound_clicks: null }]);
+});
+
+// Regression coverage for the 2026-12-07 incident: 82 LinkedIn posts
+// all failed the same way in one run, and job_run_state.last_summary
+// ended up an 80+-line wall of near-identical entries. Failures must
+// collapse into one group per distinct reason, with a bounded sample
+// of ids and one example's errorDetails, not one entry per post.
+test("runPostStatsCapture collapses many posts failing the same way into one group with a count, a bounded id sample, and one errorDetails example", async (t) => {
+  const now = new Date("2026-12-07T00:00:00Z");
+  const errorLogs: unknown[] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    errorLogs.push(args);
+  });
+
+  const FAILING_COUNT = 7; // exceeds the 5-id sample cap
+  const pending = Array.from({ length: FAILING_COUNT }, (_, i) => pendingRow(`li-${i}`, "linkedin", "2026-11-01T00:00:00Z", "day_7"));
+  const details: Record<string, { platform: "linkedin"; externalPostId: string; accessTokenVaultId: string; externalAccountId: string }> = {};
+  for (let i = 0; i < FAILING_COUNT; i++) {
+    details[`li-${i}`] = { platform: "linkedin", externalPostId: `urn:li:share:${i}`, accessTokenVaultId: `v${i}`, externalAccountId: "urn:li:organization:9" };
+  }
+
+  const linkedInErrorBody = {
+    message: "Invalid param. Please see errorDetails for more information.",
+    errorDetails: { inputErrors: [{ input: { inputPath: { fieldPath: "shares[0]" } }, code: "QUERY_PARAM_NOT_ALLOWED" }] },
+  };
+
+  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+    const url = input.toString();
+    if (url.endsWith("/api/post-stats/pending")) return jsonResponse(200, pending);
+    if (url.includes("/organizationalEntityShareStatistics")) return jsonResponse(400, linkedInErrorBody);
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const { db } = fakeDb({ details });
+  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
+
+  assert.equal(result.attempted, FAILING_COUNT);
+  assert.equal(result.milestonesCaptured, 0);
+  assert.equal(result.failures.length, 1, "every post failed the same way, so there's exactly one group");
+  assert.equal(result.failures[0]!.count, FAILING_COUNT);
+  assert.equal(result.failures[0]!.samplePublishTargetIds.length, 5, "the id sample is capped, not one per failing post");
+  assert.deepEqual(result.failures[0]!.sampleErrorDetails, linkedInErrorBody.errorDetails);
+  assert.equal(errorLogs.length, 1, "one compact log line for the whole group, not one per post");
 });
 
 test("runPostStatsCapture dispatches to LinkedIn's share-statistics call for a linkedin post", async (t) => {
