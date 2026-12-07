@@ -606,3 +606,23 @@ export const appHeartbeat = pgTable("app_heartbeat", {
   queueOldestPendingAt: timestamp("queue_oldest_pending_at", { withTimezone: true }),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+// Generic "when did this periodic job last run" record (2026-12), one
+// row per job name — same one-row-per-key shape as appHeartbeat above,
+// for the same reason: a second job that needs this can add its own
+// row without a new table. First user: the post-stats capture cron
+// (src/lib/post-stats-capture.ts), which wants to run every 30 days but
+// Vercel cron only offers daily-or-shorter schedules, so it runs daily
+// and skips itself until lastSucceededAt is 30 days old — see
+// isCaptureDue. lastSucceededAt is set once the run completes end to
+// end (reaching the platform APIs and posting back, even if individual
+// posts failed or nothing was pending) — a crash before that point
+// leaves it untouched, so the next daily tick retries rather than
+// waiting out a full interval on a run that never actually happened.
+export const jobRunState = pgTable("job_run_state", {
+  jobName: text("job_name").primaryKey(),
+  lastRunAt: timestamp("last_run_at", { withTimezone: true }),
+  lastSucceededAt: timestamp("last_succeeded_at", { withTimezone: true }),
+  lastSummary: jsonb("last_summary"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
