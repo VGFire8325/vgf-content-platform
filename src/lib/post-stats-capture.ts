@@ -51,7 +51,8 @@ type Platform = (typeof platformEnum.enumValues)[number];
 //     src/db/schema.ts's own postStats column comments).
 // Nothing here is a fallback scraper — if a metric turns out to be
 // unavailable in practice (not just undocumented), that will show up
-// as a per-post failure in the run summary rather than a silent guess.
+// as a failure in the run summary (grouped by reason — see
+// CaptureFailureGroup below) rather than a silent guess.
 
 export const CAPTURE_JOB_NAME = "post_stats_capture";
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -138,10 +139,19 @@ async function captureOneMetrics(db: DB, detail: CaptureDetail, publishedAt: str
   throw new Error(`post-stats capture is not implemented for platform '${detail.platform}'`);
 }
 
-export interface CaptureFailure {
-  publishTargetId: string;
+// Grouped by (platform, reason) rather than one entry per post — a
+// systemic failure (every LinkedIn post rejected the same way, as
+// actually happened in production on 2026-12-07) would otherwise leave
+// job_run_state.last_summary an 80+-line wall of near-identical
+// entries. sampleErrorDetails carries one example's full
+// errorDetails (see errors.ts's classifyLinkedInError), not just the
+// generic message, without repeating it per post.
+export interface CaptureFailureGroup {
   platform: Platform;
   reason: string;
+  count: number;
+  samplePublishTargetIds: string[];
+  sampleErrorDetails?: unknown;
 }
 
 export interface CaptureRunResult {
@@ -149,8 +159,40 @@ export interface CaptureRunResult {
   milestonesCaptured: number;
   inserted: number;
   updated: number;
-  failures: CaptureFailure[];
+  failures: CaptureFailureGroup[];
   rejected: { row: unknown; reason: string }[];
+}
+
+const MAX_FAILURE_SAMPLE_IDS = 5;
+
+interface RawFailure {
+  publishTargetId: string;
+  platform: Platform;
+  reason: string;
+  errorDetails?: unknown;
+}
+
+function groupFailures(raw: RawFailure[]): CaptureFailureGroup[] {
+  const groups = new Map<string, CaptureFailureGroup>();
+  for (const f of raw) {
+    const key = `${f.platform}:${f.reason}`;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.count += 1;
+      if (existing.samplePublishTargetIds.length < MAX_FAILURE_SAMPLE_IDS) {
+        existing.samplePublishTargetIds.push(f.publishTargetId);
+      }
+    } else {
+      groups.set(key, {
+        platform: f.platform,
+        reason: f.reason,
+        count: 1,
+        samplePublishTargetIds: [f.publishTargetId],
+        sampleErrorDetails: f.errorDetails,
+      });
+    }
+  }
+  return Array.from(groups.values());
 }
 
 // Purely informational — never read back to gate a run. One row,
@@ -170,12 +212,12 @@ export interface RunPostStatsCaptureOptions {
 // Groups the flat (post, milestone) candidate list from /pending by
 // post, so a post with both day_7 and day_30 outstanding at once
 // (e.g. after several missed cron days) gets exactly one platform API
-// call and, on failure, exactly one failure entry/log line — not one
-// per outstanding milestone. This is also what keeps a single day's
-// run from ever logging the same failing post more than once: each
-// cron tick calls this once, each post appears in the grouped map
-// once, so "retry daily, log once per day at most" falls out of the
-// daily-cron schedule itself without needing separate dedup state.
+// call and, on failure, exactly one failure entry — not one per
+// outstanding milestone. Combined with groupFailures below (which
+// further collapses many posts failing the same way into one log
+// line) and the daily-only cron schedule, this is what keeps "retry
+// daily, log a repeatedly-failing post at most once a day" true
+// without needing separate per-post dedup state.
 function groupByPost(candidates: PendingPostStatJson[]): Map<string, { platform: Platform; publishedAt: string; milestones: Milestone[] }> {
   const grouped = new Map<string, { platform: Platform; publishedAt: string; milestones: Milestone[] }>();
   for (const candidate of candidates) {
@@ -217,12 +259,12 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
   const detailByTarget = new Map(details.map((d) => [d.publishTargetId, d]));
 
   const rows: ({ publish_target_id: string; milestone: Milestone; age_days: number } & MetricRow)[] = [];
-  const failures: CaptureFailure[] = [];
+  const rawFailures: RawFailure[] = [];
 
   for (const [publishTargetId, post] of postsByTarget) {
     const detail = detailByTarget.get(publishTargetId);
     if (!detail) {
-      failures.push({ publishTargetId, platform: post.platform, reason: "publish target or platform connection not found" });
+      rawFailures.push({ publishTargetId, platform: post.platform, reason: "publish target or platform connection not found" });
       continue;
     }
     try {
@@ -233,12 +275,22 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      failures.push({ publishTargetId, platform: post.platform, reason });
-      console.error(
-        "post-stats capture failed for one post (continuing with the rest of the run):",
-        JSON.stringify({ publishTargetId, platform: post.platform, milestones: post.milestones, reason }),
-      );
+      const errorDetails = err && typeof err === "object" && "errorDetails" in err ? (err as { errorDetails?: unknown }).errorDetails : undefined;
+      rawFailures.push({ publishTargetId, platform: post.platform, reason, errorDetails });
     }
+  }
+
+  // One compact log line per distinct (platform, reason) — not one per
+  // post — so a systemic failure affecting dozens of posts (every
+  // LinkedIn call rejected the same way, as actually happened
+  // 2026-12-07) shows up as one line with a count and a sample, not a
+  // wall of near-identical entries.
+  const failures = groupFailures(rawFailures);
+  for (const group of failures) {
+    console.error(
+      "post-stats capture: posts failing with the same reason (continuing with the rest of the run):",
+      JSON.stringify({ platform: group.platform, reason: group.reason, count: group.count, samplePublishTargetIds: group.samplePublishTargetIds, sampleErrorDetails: group.sampleErrorDetails }),
+    );
   }
 
   let ingestResult: IngestResult | null = null;

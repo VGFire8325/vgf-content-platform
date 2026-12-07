@@ -70,18 +70,38 @@ export function classifyMetaError(status: number, body: unknown): Error {
 
 // LinkedIn's REST API returns the auth-relevant HTTP status (401/403)
 // directly, same as Pinterest — no Meta-style buried-in-400 quirk here.
-// Not verified against a live call in this environment (outbound
-// proxy blocks linkedin.com by policy); shape follows LinkedIn's
-// documented error contract.
-export function classifyLinkedInError(status: number, body: unknown): Error {
+// Confirmed live (2026-12-07, diagnosing every LinkedIn post-stats
+// capture failing): a 400 body looks like
+// { message: "Invalid param...", errorDetails: { inputErrors: [{
+// input: { inputPath: { fieldPath: "shares[0]" } }, code:
+// "QUERY_PARAM_NOT_ALLOWED" }] }, status: 400 } — `message` alone
+// ("Invalid param. Please see errorDetails for more information.") is
+// useless on its own; errorDetails is where the actual field/reason
+// lives, so it's attached to the thrown error (same pattern as
+// Pinterest's `pinterestCode` above) for a caller that wants to log or
+// inspect it, never swallowed.
+export type LinkedInClassifiedError = Error & { errorDetails?: unknown };
+
+function extractErrorDetails(body: unknown): unknown {
+  if (body && typeof body === "object" && "errorDetails" in body) {
+    return (body as { errorDetails: unknown }).errorDetails;
+  }
+  return undefined;
+}
+
+export function classifyLinkedInError(status: number, body: unknown): LinkedInClassifiedError {
   const message = extractMessage(body) ?? `LinkedIn API error (HTTP ${status})`;
-  if (status === 401 || status === 403) {
-    return new PlatformAuthError(message);
+  const errorDetails = extractErrorDetails(body);
+  const err: LinkedInClassifiedError =
+    status === 401 || status === 403
+      ? new PlatformAuthError(message)
+      : status === 400 || status === 422
+        ? new PlatformValidationError(message)
+        : new Error(message); // 5xx/429/network — retryable per §5
+  if (errorDetails !== undefined) {
+    err.errorDetails = errorDetails;
   }
-  if (status === 400 || status === 422) {
-    return new PlatformValidationError(message);
-  }
-  return new Error(message); // 5xx/429/network — retryable per §5
+  return err;
 }
 
 function extractMessage(body: unknown): string | undefined {
