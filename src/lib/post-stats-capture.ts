@@ -4,7 +4,7 @@ import { contentItems, jobRunState, platformConnections, platformEnum, publishTa
 import { getOrganizationShareStatistics } from "@/lib/platforms/linkedin";
 import { getPinAnalytics } from "@/lib/platforms/pinterest";
 import { readSecret } from "@/lib/vault";
-import type { IngestResult } from "./post-stats";
+import type { IngestResult, Milestone } from "./post-stats";
 
 type DB = typeof DbClient;
 type Platform = (typeof platformEnum.enumValues)[number];
@@ -21,6 +21,15 @@ type Platform = (typeof platformEnum.enumValues)[number];
 // would, then resolves each pending post's platform-call details
 // (external post id, connection, access token) directly from the
 // database since this runs inside the same app that owns that data.
+//
+// Fixed-age snapshots, not a periodic sweep: every post gets measured
+// exactly twice — day_7 and day_30 since publish — never before it
+// reaches that age, and a post stays "pending" for a milestone until
+// it's actually captured, so a missed cron day just catches up on the
+// next run rather than being skipped. Runs daily (vercel.json); there
+// is no run-level gate — job_run_state (schema.ts) is written after
+// every run purely for "when did this last run and what happened,"
+// never read to decide whether to run.
 //
 // Per-platform data availability, confirmed against each platform's
 // own API where this environment's outbound proxy allowed checking
@@ -45,18 +54,10 @@ type Platform = (typeof platformEnum.enumValues)[number];
 // as a per-post failure in the run summary rather than a silent guess.
 
 export const CAPTURE_JOB_NAME = "post_stats_capture";
-export const CAPTURE_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
-export const CAPTURE_MIN_POST_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 function dateOnly(d: Date): string {
   return d.toISOString().slice(0, 10);
-}
-
-// Pure — unit-testable without a database. null (never captured
-// successfully) is always due.
-export function isCaptureDue(lastSucceededAt: Date | null, now: Date = new Date()): boolean {
-  if (lastSucceededAt === null) return true;
-  return now.getTime() - lastSucceededAt.getTime() >= CAPTURE_INTERVAL_MS;
 }
 
 interface PendingPostStatJson {
@@ -64,7 +65,7 @@ interface PendingPostStatJson {
   platform: Platform;
   externalPostUrl: string | null;
   publishedAt: string;
-  lastCapturedOn: string | null;
+  milestone: Milestone;
 }
 
 interface CaptureDetail {
@@ -101,10 +102,14 @@ interface MetricRow {
   reposts?: number | null;
 }
 
-// One platform API call per post, no retry — a failure here (auth
-// rejection, a rate limit, an unexpected response shape) is caught by
-// the caller and recorded against this one post; it never aborts the
-// rest of the run and never loops to retry the same call.
+// One platform API call per post (not per outstanding milestone — see
+// groupByPost below), no retry — a failure here (auth rejection, a
+// rate limit, an unexpected response shape) is caught by the caller
+// and recorded against this one post; it never aborts the rest of the
+// run and never loops to retry the same call. A post that keeps
+// failing (e.g. a LinkedIn 403 that never clears) simply stays
+// pending and gets tried again on tomorrow's run — this function
+// itself has no memory of past attempts.
 async function captureOneMetrics(db: DB, detail: CaptureDetail, publishedAt: string, now: Date): Promise<MetricRow> {
   if (!detail.externalPostId) {
     throw new Error(`no external post id stored for this ${detail.platform} publish target`);
@@ -140,17 +145,17 @@ export interface CaptureFailure {
 }
 
 export interface CaptureRunResult {
-  skipped: boolean;
-  reason?: string;
-  nextDueAt?: string;
-  attempted: number;
-  captured: number;
+  attempted: number; // distinct posts attempted, not post*milestone pairs
+  milestonesCaptured: number;
   inserted: number;
   updated: number;
   failures: CaptureFailure[];
   rejected: { row: unknown; reason: string }[];
 }
 
+// Purely informational — never read back to gate a run. One row,
+// overwritten every run, so job_run_state always shows "when did this
+// last run and what happened" without growing unbounded.
 async function recordRun(db: DB, now: Date, summary: unknown): Promise<void> {
   const values = { jobName: CAPTURE_JOB_NAME, lastRunAt: now, lastSucceededAt: now, lastSummary: summary, updatedAt: now };
   await db.insert(jobRunState).values(values).onConflictDoUpdate({ target: jobRunState.jobName, set: values });
@@ -160,34 +165,38 @@ export interface RunPostStatsCaptureOptions {
   appBaseUrl: string;
   statsIngestToken: string;
   now?: Date;
-  // Bypasses the 30-day gate — for the manual-trigger script/testing
-  // only; the cron route itself never sets this.
-  force?: boolean;
 }
 
-function emptyResult(): CaptureRunResult {
-  return { skipped: false, attempted: 0, captured: 0, inserted: 0, updated: 0, failures: [], rejected: [] };
+// Groups the flat (post, milestone) candidate list from /pending by
+// post, so a post with both day_7 and day_30 outstanding at once
+// (e.g. after several missed cron days) gets exactly one platform API
+// call and, on failure, exactly one failure entry/log line — not one
+// per outstanding milestone. This is also what keeps a single day's
+// run from ever logging the same failing post more than once: each
+// cron tick calls this once, each post appears in the grouped map
+// once, so "retry daily, log once per day at most" falls out of the
+// daily-cron schedule itself without needing separate dedup state.
+function groupByPost(candidates: PendingPostStatJson[]): Map<string, { platform: Platform; publishedAt: string; milestones: Milestone[] }> {
+  const grouped = new Map<string, { platform: Platform; publishedAt: string; milestones: Milestone[] }>();
+  for (const candidate of candidates) {
+    const existing = grouped.get(candidate.publishTargetId);
+    if (existing) {
+      existing.milestones.push(candidate.milestone);
+    } else {
+      grouped.set(candidate.publishTargetId, { platform: candidate.platform, publishedAt: candidate.publishedAt, milestones: [candidate.milestone] });
+    }
+  }
+  return grouped;
 }
 
-// Orchestrates one capture pass: gate on the 30-day interval, discover
-// pending posts via GET /api/post-stats/pending, fetch each one's
-// metrics from the platform it was published to, and POST the results
-// back to /api/post-stats — both calls authenticated with
-// STATS_INGEST_TOKEN over real HTTP, exactly as an external capture
-// tool would use them. The 30-day clock is set on any run that
-// completes end to end, even one that captured zero rows (nothing
-// pending, or every post failed) — see the jobRunState comment in
-// schema.ts for why.
+// Orchestrates one capture pass: discover outstanding (post, milestone)
+// pairs via GET /api/post-stats/pending, fetch each distinct post's
+// metrics once from the platform it was published to, and POST one
+// row per outstanding milestone back to /api/post-stats — both calls
+// authenticated with STATS_INGEST_TOKEN over real HTTP, exactly as an
+// external capture tool would use them.
 export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptions): Promise<CaptureRunResult> {
   const now = opts.now ?? new Date();
-
-  const [state] = await db.select().from(jobRunState).where(eq(jobRunState.jobName, CAPTURE_JOB_NAME)).limit(1);
-  const lastSucceededAt = state?.lastSucceededAt ?? null;
-
-  if (!opts.force && !isCaptureDue(lastSucceededAt, now)) {
-    const nextDueAt = new Date(lastSucceededAt!.getTime() + CAPTURE_INTERVAL_MS);
-    return { ...emptyResult(), skipped: true, reason: "not due yet", nextDueAt: nextDueAt.toISOString() };
-  }
 
   const pendingResponse = await fetch(`${opts.appBaseUrl}/api/post-stats/pending`, {
     headers: { authorization: `Bearer ${opts.statsIngestToken}` },
@@ -196,41 +205,38 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
     throw new Error(`GET /api/post-stats/pending failed: HTTP ${pendingResponse.status}`);
   }
   const pending = (await pendingResponse.json()) as PendingPostStatJson[];
+  const postsByTarget = groupByPost(pending);
 
-  // listPendingPostStats (src/lib/post-stats.ts) already applies its
-  // own "at least 3 days old, not recaptured within 7 days" rule — this
-  // is this routine's own, stricter age floor on top of that (the
-  // brief calls for 14 days minimum before a post counts as capturable
-  // at all).
-  const minPublishedAt = now.getTime() - CAPTURE_MIN_POST_AGE_MS;
-  const candidates = pending.filter((p) => new Date(p.publishedAt).getTime() <= minPublishedAt);
-
-  if (candidates.length === 0) {
-    await recordRun(db, now, { attempted: 0, captured: 0, failures: [] });
-    return emptyResult();
+  if (postsByTarget.size === 0) {
+    const result: CaptureRunResult = { attempted: 0, milestonesCaptured: 0, inserted: 0, updated: 0, failures: [], rejected: [] };
+    await recordRun(db, now, result);
+    return result;
   }
 
-  const details = await loadCaptureDetails(db, candidates.map((c) => c.publishTargetId));
+  const details = await loadCaptureDetails(db, Array.from(postsByTarget.keys()));
   const detailByTarget = new Map(details.map((d) => [d.publishTargetId, d]));
 
-  const rows: ({ publish_target_id: string } & MetricRow)[] = [];
+  const rows: ({ publish_target_id: string; milestone: Milestone; age_days: number } & MetricRow)[] = [];
   const failures: CaptureFailure[] = [];
 
-  for (const candidate of candidates) {
-    const detail = detailByTarget.get(candidate.publishTargetId);
+  for (const [publishTargetId, post] of postsByTarget) {
+    const detail = detailByTarget.get(publishTargetId);
     if (!detail) {
-      failures.push({ publishTargetId: candidate.publishTargetId, platform: candidate.platform, reason: "publish target or platform connection not found" });
+      failures.push({ publishTargetId, platform: post.platform, reason: "publish target or platform connection not found" });
       continue;
     }
     try {
-      const metrics = await captureOneMetrics(db, detail, candidate.publishedAt, now);
-      rows.push({ publish_target_id: candidate.publishTargetId, ...metrics });
+      const metrics = await captureOneMetrics(db, detail, post.publishedAt, now);
+      const ageDays = Math.floor((now.getTime() - new Date(post.publishedAt).getTime()) / DAY_MS);
+      for (const milestone of post.milestones) {
+        rows.push({ publish_target_id: publishTargetId, milestone, age_days: ageDays, ...metrics });
+      }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      failures.push({ publishTargetId: candidate.publishTargetId, platform: candidate.platform, reason });
+      failures.push({ publishTargetId, platform: post.platform, reason });
       console.error(
         "post-stats capture failed for one post (continuing with the rest of the run):",
-        JSON.stringify({ publishTargetId: candidate.publishTargetId, platform: candidate.platform, reason }),
+        JSON.stringify({ publishTargetId, platform: post.platform, milestones: post.milestones, reason }),
       );
     }
   }
@@ -249,9 +255,8 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
   }
 
   const result: CaptureRunResult = {
-    skipped: false,
-    attempted: candidates.length,
-    captured: rows.length,
+    attempted: postsByTarget.size,
+    milestonesCaptured: rows.length,
     inserted: ingestResult?.inserted ?? 0,
     updated: ingestResult?.updated ?? 0,
     failures,

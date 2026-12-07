@@ -576,14 +576,27 @@ export const postStats = pgTable(
     // method exists and the two need telling apart.
     captureSource: text("capture_source").notNull().default("manual_chrome"),
     // The calendar day this snapshot represents, not when the row was
-    // inserted (that's fetchedAt) — the ingest upserts on
-    // (publishTargetId, capturedOn) so re-running the same day's
-    // capture updates in place instead of accumulating duplicate rows,
-    // while still keeping yesterday's snapshot as history.
+    // inserted (that's fetchedAt).
     capturedOn: date("captured_on").notNull().default(sql`current_date`),
+    // Which fixed-age checkpoint this snapshot is for — 'day_7' |
+    // 'day_30' (2026-12: two comparable snapshots per post instead of
+    // one "latest" row, so post_performance can show both side by
+    // side — see migration 0018's views). Plain text, not an enum,
+    // same precedent as audienceTag/topicTag above, so a third
+    // milestone doesn't need a migration to add. The unique index
+    // below is what the ingest upserts on, replacing migration 0014's
+    // (publishTargetId, capturedOn) index — see migration 0017's
+    // comment for why that changed instead of being edited in place.
+    milestone: text("milestone").notNull(),
+    // The post's real elapsed age in days *at the moment this was
+    // captured* — not necessarily exactly 7 or 30: a missed cron day
+    // means a milestone catches up late, and ageDays records exactly
+    // how late, so a day_7 row captured on time can be told apart from
+    // one captured 9 days late when comparing across posts.
+    ageDays: integer("age_days").notNull(),
     fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [uniqueIndex("post_stats_target_captured_on_unique").on(table.publishTargetId, table.capturedOn)],
+  (table) => [uniqueIndex("post_stats_target_milestone_unique").on(table.publishTargetId, table.milestone)],
 );
 
 // External-monitor heartbeat for social posting (Pinterest/LinkedIn),

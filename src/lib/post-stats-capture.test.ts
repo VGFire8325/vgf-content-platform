@@ -1,46 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { jobRunState, publishTargets } from "@/db/schema";
-import { CAPTURE_JOB_NAME, isCaptureDue, runPostStatsCapture } from "./post-stats-capture";
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-test("isCaptureDue is always due when it has never succeeded", () => {
-  assert.equal(isCaptureDue(null, new Date("2026-12-01")), true);
-});
-
-test("isCaptureDue is not due before 30 days have passed", () => {
-  const lastSucceededAt = new Date("2026-12-01T00:00:00Z");
-  const now = new Date(lastSucceededAt.getTime() + 29 * DAY_MS);
-  assert.equal(isCaptureDue(lastSucceededAt, now), false);
-});
-
-test("isCaptureDue is due once 30 days have passed", () => {
-  const lastSucceededAt = new Date("2026-12-01T00:00:00Z");
-  const now = new Date(lastSucceededAt.getTime() + 30 * DAY_MS);
-  assert.equal(isCaptureDue(lastSucceededAt, now), true);
-});
+import { CAPTURE_JOB_NAME, runPostStatsCapture } from "./post-stats-capture";
 
 // A minimal fake db: just enough surface for runPostStatsCapture's own
-// calls (the jobRunState gate read, loadCaptureDetails' join select,
-// and recordRun's upsert) plus readSecret's db.execute — same
-// "fake just enough of drizzle for this call path" approach as
-// connection-refresh.test.ts's fakeDb.
+// calls (loadCaptureDetails' join select and recordRun's upsert) plus
+// readSecret's db.execute — same "fake just enough of drizzle for this
+// call path" approach as connection-refresh.test.ts's fakeDb. There's
+// no job_run_state *read* anymore (no run-level gate to check), so the
+// fake only needs to answer the publishTargets join and the insert.
 function fakeDb(opts: {
-  lastSucceededAt?: Date | null;
   details?: Record<string, { platform: "pinterest" | "linkedin"; externalPostId: string | null; accessTokenVaultId: string; externalAccountId: string }>;
 }) {
   const recorded: { values: Record<string, unknown> }[] = [];
   const db = {
     select: (_cols?: unknown) => ({
       from: (table: unknown) => {
-        if (table === jobRunState) {
-          return {
-            where: () => ({
-              limit: async () => (opts.lastSucceededAt === undefined ? [] : [{ lastSucceededAt: opts.lastSucceededAt }]),
-            }),
-          };
-        }
         if (table === publishTargets) {
           return {
             innerJoin: () => ({
@@ -77,99 +52,11 @@ function jsonResponse(status: number, body: unknown): Response {
   return { ok: status >= 200 && status < 300, status, json: async () => body } as unknown as Response;
 }
 
-test("runPostStatsCapture skips without calling fetch when not due yet", async (t) => {
-  t.mock.method(globalThis, "fetch", async () => {
-    throw new Error("fetch should not be called when the capture isn't due");
-  });
-  const now = new Date("2026-12-07T00:00:00Z");
-  const { db } = fakeDb({ lastSucceededAt: new Date(now.getTime() - 5 * DAY_MS) });
+function pendingRow(publishTargetId: string, platform: string, publishedAt: string, milestone: "day_7" | "day_30") {
+  return { publishTargetId, platform, externalPostUrl: null, publishedAt, milestone };
+}
 
-  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
-  assert.equal(result.skipped, true);
-  assert.equal(result.reason, "not due yet");
-  assert.equal(result.nextDueAt, new Date(now.getTime() + 25 * DAY_MS).toISOString());
-});
-
-test("runPostStatsCapture with force runs even though the 30-day gate hasn't elapsed", async (t) => {
-  const now = new Date("2026-12-07T00:00:00Z");
-  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
-    const url = input.toString();
-    if (url.endsWith("/api/post-stats/pending")) return jsonResponse(200, []);
-    throw new Error(`Unexpected fetch call: ${url}`);
-  });
-  const { db } = fakeDb({ lastSucceededAt: new Date(now.getTime() - 1 * DAY_MS) });
-
-  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now, force: true });
-  assert.equal(result.skipped, false);
-});
-
-test("runPostStatsCapture filters out posts younger than 14 days even though /pending already returned them", async (t) => {
-  const now = new Date("2026-12-07T00:00:00Z");
-  const youngPost = { publishTargetId: "young", platform: "pinterest", externalPostUrl: null, publishedAt: new Date(now.getTime() - 10 * DAY_MS).toISOString(), lastCapturedOn: null };
-  const oldPost = { publishTargetId: "old", platform: "pinterest", externalPostUrl: null, publishedAt: new Date(now.getTime() - 20 * DAY_MS).toISOString(), lastCapturedOn: null };
-
-  let postedBody: unknown = null;
-  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
-    const url = input.toString();
-    if (url.endsWith("/api/post-stats/pending")) return jsonResponse(200, [youngPost, oldPost]);
-    if (url.endsWith("/api/post-stats") && init?.method === "POST") {
-      postedBody = JSON.parse(init.body as string);
-      return jsonResponse(200, { inserted: 1, updated: 0, rejected: [] });
-    }
-    if (url.includes("api.pinterest.com") || url.includes("api-sandbox.pinterest.com")) {
-      return jsonResponse(200, { all: { summary_metrics: { IMPRESSION: 100, SAVE: 5, PIN_CLICK: 2, OUTBOUND_CLICK: 1 } } });
-    }
-    throw new Error(`Unexpected fetch call: ${url}`);
-  });
-
-  const { db, recorded } = fakeDb({
-    lastSucceededAt: null,
-    details: { old: { platform: "pinterest", externalPostId: "pin-old", accessTokenVaultId: "vault-1", externalAccountId: "" } },
-  });
-
-  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
-  assert.equal(result.attempted, 1, "only the 20-day-old post should count as attempted");
-  assert.equal(result.captured, 1);
-  assert.deepEqual(postedBody, [{ publish_target_id: "old", impressions: 100, saves: 5, clicks: 2, outbound_clicks: 1 }]);
-  assert.equal(recorded.length, 1, "a successful run records job_run_state once");
-  assert.equal((recorded[0]!.values as { jobName: string }).jobName, CAPTURE_JOB_NAME);
-});
-
-test("runPostStatsCapture keeps going after one post's platform call fails, and reports it as a failure", async (t) => {
-  const now = new Date("2026-12-07T00:00:00Z");
-  const old = (id: string, platform: string) => ({ publishTargetId: id, platform, externalPostUrl: null, publishedAt: new Date(now.getTime() - 20 * DAY_MS).toISOString(), lastCapturedOn: null });
-
-  let postedBody: unknown = null;
-  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
-    const url = input.toString();
-    if (url.endsWith("/api/post-stats/pending")) return jsonResponse(200, [old("fails", "pinterest"), old("ok", "pinterest")]);
-    if (url.endsWith("/api/post-stats") && init?.method === "POST") {
-      postedBody = JSON.parse(init.body as string);
-      return jsonResponse(200, { inserted: 1, updated: 0, rejected: [] });
-    }
-    if (url.includes("/pins/pin-fail/")) return jsonResponse(403, { message: "Not authorized" });
-    if (url.includes("/pins/pin-ok/")) return jsonResponse(200, { all: { summary_metrics: { IMPRESSION: 9 } } });
-    throw new Error(`Unexpected fetch call: ${url}`);
-  });
-
-  const { db } = fakeDb({
-    lastSucceededAt: null,
-    details: {
-      fails: { platform: "pinterest", externalPostId: "pin-fail", accessTokenVaultId: "v1", externalAccountId: "" },
-      ok: { platform: "pinterest", externalPostId: "pin-ok", accessTokenVaultId: "v2", externalAccountId: "" },
-    },
-  });
-
-  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
-  assert.equal(result.attempted, 2);
-  assert.equal(result.captured, 1, "the failing post is excluded from what gets posted; the other still succeeds");
-  assert.equal(result.failures.length, 1);
-  assert.equal(result.failures[0]!.publishTargetId, "fails");
-  assert.match(result.failures[0]!.reason, /Not authorized/);
-  assert.deepEqual(postedBody, [{ publish_target_id: "ok", impressions: 9, saves: null, clicks: null, outbound_clicks: null }]);
-});
-
-test("runPostStatsCapture records a run even when nothing was pending, without POSTing an empty body", async (t) => {
+test("runPostStatsCapture records a run even when nothing is pending, without POSTing an empty body", async (t) => {
   const now = new Date("2026-12-07T00:00:00Z");
   let postCalled = false;
   t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
@@ -181,11 +68,152 @@ test("runPostStatsCapture records a run even when nothing was pending, without P
     }
     throw new Error(`Unexpected fetch call: ${url}`);
   });
-  const { db, recorded } = fakeDb({ lastSucceededAt: null });
+  const { db, recorded } = fakeDb({});
 
   const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
-  assert.equal(result.skipped, false);
   assert.equal(result.attempted, 0);
+  assert.equal(result.milestonesCaptured, 0);
   assert.equal(postCalled, false, "no reason to POST an empty array");
-  assert.equal(recorded.length, 1);
+  assert.equal(recorded.length, 1, "job_run_state is still written, for logging only");
+  assert.equal((recorded[0]!.values as { jobName: string }).jobName, CAPTURE_JOB_NAME);
+});
+
+test("runPostStatsCapture makes exactly one platform call and posts one row for a post with only day_7 outstanding", async (t) => {
+  const now = new Date("2026-12-07T00:00:00Z");
+  let pinterestCalls = 0;
+  let postedBody: unknown = null;
+
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    const url = input.toString();
+    if (url.endsWith("/api/post-stats/pending")) {
+      return jsonResponse(200, [pendingRow("p1", "pinterest", "2026-11-30T00:00:00Z", "day_7")]);
+    }
+    if (url.includes("/pins/pin-1/analytics")) {
+      pinterestCalls += 1;
+      return jsonResponse(200, { all: { summary_metrics: { IMPRESSION: 100, SAVE: 5, PIN_CLICK: 2, OUTBOUND_CLICK: 1 } } });
+    }
+    if (url.endsWith("/api/post-stats") && init?.method === "POST") {
+      postedBody = JSON.parse(init.body as string);
+      return jsonResponse(200, { inserted: 1, updated: 0, rejected: [] });
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const { db } = fakeDb({ details: { p1: { platform: "pinterest", externalPostId: "pin-1", accessTokenVaultId: "v1", externalAccountId: "" } } });
+  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
+
+  assert.equal(pinterestCalls, 1);
+  assert.equal(result.attempted, 1);
+  assert.equal(result.milestonesCaptured, 1);
+  assert.deepEqual(postedBody, [{ publish_target_id: "p1", milestone: "day_7", age_days: 7, impressions: 100, saves: 5, clicks: 2, outbound_clicks: 1 }]);
+});
+
+test("runPostStatsCapture catches up a post with both day_7 and day_30 outstanding using a single platform call", async (t) => {
+  const now = new Date("2026-12-07T00:00:00Z");
+  let pinterestCalls = 0;
+  let postedBody: { milestone: string; age_days: number }[] = [];
+
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    const url = input.toString();
+    if (url.endsWith("/api/post-stats/pending")) {
+      // Both milestones outstanding for the same post — several missed cron days.
+      return jsonResponse(200, [
+        pendingRow("p1", "pinterest", "2026-10-01T00:00:00Z", "day_7"),
+        pendingRow("p1", "pinterest", "2026-10-01T00:00:00Z", "day_30"),
+      ]);
+    }
+    if (url.includes("/pins/pin-1/analytics")) {
+      pinterestCalls += 1;
+      return jsonResponse(200, { all: { summary_metrics: { IMPRESSION: 900 } } });
+    }
+    if (url.endsWith("/api/post-stats") && init?.method === "POST") {
+      postedBody = JSON.parse(init.body as string);
+      return jsonResponse(200, { inserted: 2, updated: 0, rejected: [] });
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const { db } = fakeDb({ details: { p1: { platform: "pinterest", externalPostId: "pin-1", accessTokenVaultId: "v1", externalAccountId: "" } } });
+  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
+
+  assert.equal(pinterestCalls, 1, "one post, one platform call, regardless of how many milestones are outstanding");
+  assert.equal(result.attempted, 1, "attempted counts distinct posts, not post*milestone pairs");
+  assert.equal(result.milestonesCaptured, 2);
+  assert.deepEqual(
+    postedBody.map((r) => r.milestone).sort(),
+    ["day_30", "day_7"],
+  );
+  assert.ok(postedBody.every((r) => r.age_days === 67), "both rows share the same real age at capture time");
+});
+
+test("runPostStatsCapture keeps going after one post's platform call fails, and reports/logs it exactly once even with two milestones outstanding", async (t) => {
+  const now = new Date("2026-12-07T00:00:00Z");
+  const errorLogs: unknown[] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    errorLogs.push(args);
+  });
+
+  let postedBody: unknown = null;
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    const url = input.toString();
+    if (url.endsWith("/api/post-stats/pending")) {
+      return jsonResponse(200, [
+        pendingRow("fails", "pinterest", "2026-09-01T00:00:00Z", "day_7"),
+        pendingRow("fails", "pinterest", "2026-09-01T00:00:00Z", "day_30"),
+        pendingRow("ok", "pinterest", "2026-11-30T00:00:00Z", "day_7"),
+      ]);
+    }
+    if (url.includes("/pins/pin-fail/analytics")) return jsonResponse(403, { message: "Not authorized" });
+    if (url.includes("/pins/pin-ok/analytics")) return jsonResponse(200, { all: { summary_metrics: { IMPRESSION: 9 } } });
+    if (url.endsWith("/api/post-stats") && init?.method === "POST") {
+      postedBody = JSON.parse(init.body as string);
+      return jsonResponse(200, { inserted: 1, updated: 0, rejected: [] });
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const { db } = fakeDb({
+    details: {
+      fails: { platform: "pinterest", externalPostId: "pin-fail", accessTokenVaultId: "v1", externalAccountId: "" },
+      ok: { platform: "pinterest", externalPostId: "pin-ok", accessTokenVaultId: "v2", externalAccountId: "" },
+    },
+  });
+
+  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
+
+  assert.equal(result.attempted, 2);
+  assert.equal(result.milestonesCaptured, 1, "the failing post contributes zero rows despite having two outstanding milestones");
+  assert.equal(result.failures.length, 1, "one failure entry for the post, not one per outstanding milestone");
+  assert.equal(result.failures[0]!.publishTargetId, "fails");
+  assert.match(result.failures[0]!.reason, /Not authorized/);
+  assert.equal(errorLogs.length, 1, "exactly one log line for the failing post in this run");
+  assert.deepEqual(postedBody, [{ publish_target_id: "ok", milestone: "day_7", age_days: 7, impressions: 9, saves: null, clicks: null, outbound_clicks: null }]);
+});
+
+test("runPostStatsCapture dispatches to LinkedIn's share-statistics call for a linkedin post", async (t) => {
+  const now = new Date("2026-12-07T00:00:00Z");
+  let requestedUrl = "";
+  let postedBody: unknown = null;
+
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+    const url = input.toString();
+    if (url.endsWith("/api/post-stats/pending")) {
+      return jsonResponse(200, [pendingRow("li1", "linkedin", "2026-11-30T00:00:00Z", "day_7")]);
+    }
+    if (url.includes("/organizationalEntityShareStatistics")) {
+      requestedUrl = url;
+      return jsonResponse(200, { elements: [{ totalShareStatistics: { impressionCount: 50, clickCount: 3, likeCount: 2, commentCount: 1, shareCount: 0 } }] });
+    }
+    if (url.endsWith("/api/post-stats") && init?.method === "POST") {
+      postedBody = JSON.parse(init.body as string);
+      return jsonResponse(200, { inserted: 1, updated: 0, rejected: [] });
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const { db } = fakeDb({ details: { li1: { platform: "linkedin", externalPostId: "urn:li:share:1", accessTokenVaultId: "v1", externalAccountId: "urn:li:organization:9" } } });
+  await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
+
+  assert.ok(requestedUrl.includes("urn%3Ali%3Aorganization%3A9") || requestedUrl.includes("urn:li:organization:9"));
+  assert.deepEqual(postedBody, [{ publish_target_id: "li1", milestone: "day_7", age_days: 7, impressions: 50, clicks: 3, reactions: 2, comments: 1, reposts: 0 }]);
 });
