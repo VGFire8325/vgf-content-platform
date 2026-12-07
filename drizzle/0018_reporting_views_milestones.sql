@@ -6,8 +6,15 @@
 -- reviewer can compare a post's 7-day and 30-day numbers directly
 -- without a second query. Still read-only/additive and not modeled in
 -- src/db/schema.ts, same as 0015 — CREATE OR REPLACE VIEW never
--- touches table data.
-CREATE OR REPLACE VIEW post_performance AS
+-- touches table data. Both views are dropped and recreated rather than
+-- CREATE OR REPLACE'd in place — Postgres allows CREATE OR REPLACE
+-- VIEW to add trailing columns but not rename/restructure existing
+-- ones, and these column names change. post_performance_by_tag is
+-- dropped first since it SELECTs from post_performance.
+DROP VIEW IF EXISTS post_performance_by_tag;
+DROP VIEW IF EXISTS post_performance;
+
+CREATE VIEW post_performance AS
 SELECT
   pt.id AS publish_target_id,
   ci.id AS content_item_id,
@@ -62,7 +69,7 @@ WHERE pt.status = 'published';
 -- each platform x tag_type x tag_value combination gets one row per
 -- milestone, so day_7 and day_30 aggregates stay comparable instead
 -- of being blended together.
-CREATE OR REPLACE VIEW post_performance_by_tag AS
+CREATE VIEW post_performance_by_tag AS
 WITH tagged AS (
   SELECT platform, 'topic_tag' AS tag_type, topic_tag AS tag_value, 'day_7' AS milestone, day_7_impressions AS impressions, day_7_saves AS saves, day_7_clicks AS clicks FROM post_performance
   UNION ALL
