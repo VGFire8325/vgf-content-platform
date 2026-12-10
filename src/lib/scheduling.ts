@@ -5,7 +5,7 @@ import { contentItems, platformConnections, publishTargets } from "@/db/schema";
 // Deliberately boring per docs/PHASE_0_PLAN.md §1/§4: "spread pins out
 // over time" becomes a fixed daily cap and spacing, not a smart
 // scheduler.
-export const PINTEREST_MAX_PER_DAY = 2;
+export const PINTEREST_MAX_PER_DAY = 1;
 export const PINTEREST_SPACING_HOURS = 6;
 export const PINTEREST_SCHEDULE_START_HOUR_UTC = 14; // ~10am US Eastern
 
@@ -104,43 +104,147 @@ export function nextFacebookSlot(db: typeof DbClient): Promise<Date> {
   return nextWeeklySlot(db, "facebook");
 }
 
-// LinkedIn posts the day after approval instead of on a weekly timer —
-// at roughly 2 articles/week, that naturally lands around 2 LinkedIn
-// posts/week without hardcoding which days. Also the one-off campaign
-// cadence (the evergreen-content "blitz" being the first use), scoped
-// by `campaign` so a campaign's dense schedule never counts as "the
-// latest post" for the normal (campaign: null) pipeline and vice versa —
-// the streams run independently, not pushing each other around. First
-// slot is tomorrow (not "~1 hour from now" like Facebook's weekly
-// cadence), since a same-day post isn't the point of either cadence.
-export function pickDailyCadenceSlot(lastScheduledAt: Date | null, now: Date): Date {
-  if (!lastScheduledAt) {
-    const tomorrow = new Date(now);
-    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
-    return tomorrow;
-  }
-  const dayLater = new Date(lastScheduledAt.getTime() + 24 * 60 * 60 * 1000);
-  return dayLater.getTime() < now.getTime() ? new Date(now.getTime() + 60 * 60 * 1000) : dayLater;
+// LinkedIn publish window (Spec P1, Dec 2026 social-performance review):
+// Tue/Wed/Thu only, 8:30-10:30 America/New_York, capped at 3 posts/week
+// (Monday-anchored, local). Replaces the old "+24h from the last post"
+// cadence, whose clock-time silently drifted to whatever hour the very
+// first item in a chain happened to be scheduled at — the review found
+// every post since Oct 1 going out around 1:40-2:40 AM Eastern as a
+// result, pure drift lock-in from day one, never a deliberate choice.
+//
+// No timezone library in this project (package.json has none) — these
+// use the standard Intl.DateTimeFormat offset trick instead, which is
+// DST-safe because it asks the real zone rules for the specific date in
+// question, rather than hardcoding a fixed UTC offset.
+//
+// Deliberately one fixed slot inside the window, not a random pick
+// within it — "boring by design" per docs/PHASE_0_PLAN.md §1/§4, same
+// philosophy as Pinterest's fixed-hour-plus-spacing scheduler above.
+//
+// Applies platform-wide, across every pipeline (normal and any
+// campaign/"blitz" stream alike) — Spec P2's "enforce on every path"
+// principle: LinkedIn's own posting cadence and visibility rules
+// shouldn't depend on which internal pipeline produced a post, so this
+// deliberately does NOT scope by `campaign` the way the old per-stream
+// cadence (and the repost-safety check in run-jobs/route.ts) used to.
+export const LINKEDIN_TIMEZONE = "America/New_York";
+export const LINKEDIN_PUBLISH_WEEKDAYS: ReadonlySet<string> = new Set(["Tue", "Wed", "Thu"]);
+export const LINKEDIN_PUBLISH_HOUR = 9; // fixed slot inside the 8:30-10:30 ET window
+export const LINKEDIN_PUBLISH_MINUTE = 0;
+export const LINKEDIN_MAX_PER_WEEK = 3;
+
+const WEEKDAY_OFFSET_FROM_MONDAY: Record<string, number> = {
+  Mon: 0,
+  Tue: 1,
+  Wed: 2,
+  Thu: 3,
+  Fri: 4,
+  Sat: 5,
+  Sun: 6,
+};
+
+// The IANA zone's offset from UTC, in minutes, at the given instant
+// (negative west of UTC — e.g. -300 for EST, -240 for EDT).
+function timeZoneOffsetMinutes(instant: Date, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(instant);
+  const get = (type: string) => Number(parts.find((p) => p.type === type)!.value);
+  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+  return (asUtc - instant.getTime()) / 60000;
 }
 
-export async function nextLinkedInDailySlot(db: typeof DbClient, campaign: string | null): Promise<Date> {
-  const [latest] = await db
+// The given wall-clock date/time *in timeZone*, as a real UTC Date.
+// Pure and exported so it's unit-testable without mocking the system
+// clock across a DST boundary.
+export function zonedTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): Date {
+  const localAsUtcMillis = Date.UTC(year, month - 1, day, hour, minute, 0);
+  const offsetMinutes = timeZoneOffsetMinutes(new Date(localAsUtcMillis), timeZone);
+  return new Date(localAsUtcMillis - offsetMinutes * 60000);
+}
+
+interface LocalDateParts {
+  weekday: string;
+  year: number;
+  month: number;
+  day: number;
+}
+
+function localDateParts(instant: Date, timeZone: string): LocalDateParts {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(instant);
+  const get = (type: string) => parts.find((p) => p.type === type)!.value;
+  return { weekday: get("weekday"), year: Number(get("year")), month: Number(get("month")), day: Number(get("day")) };
+}
+
+// Monday-anchored local week key (the week's Monday date, YYYY-MM-DD)
+// for the weekly cap — plain calendar-date arithmetic on the already-
+// resolved local date, no further timezone conversion needed.
+function mondayWeekKey(parts: LocalDateParts): string {
+  const offset = WEEKDAY_OFFSET_FROM_MONDAY[parts.weekday] ?? 0;
+  const monday = new Date(Date.UTC(parts.year, parts.month - 1, parts.day));
+  monday.setUTCDate(monday.getUTCDate() - offset);
+  return monday.toISOString().slice(0, 10);
+}
+
+const MAX_DAYS_AHEAD_LINKEDIN = 60;
+
+// Pure: walks forward from `after` to the next Tue/Wed/Thu America/
+// New_York day with room left in its week (per countInWeek, keyed by
+// that week's Monday date), and returns the fixed 9:00 AM ET slot on
+// that day. `countInWeek` is injected so this stays testable without a
+// database.
+export function nextLinkedInPublishSlot(after: Date, countInWeek: (weekKey: string) => number): Date {
+  let cursor = new Date(after.getTime());
+  for (let i = 0; i < MAX_DAYS_AHEAD_LINKEDIN; i++) {
+    cursor = new Date(cursor.getTime() + 24 * 60 * 60 * 1000);
+    const parts = localDateParts(cursor, LINKEDIN_TIMEZONE);
+    if (!LINKEDIN_PUBLISH_WEEKDAYS.has(parts.weekday)) continue;
+    const slot = zonedTimeToUtc(parts.year, parts.month, parts.day, LINKEDIN_PUBLISH_HOUR, LINKEDIN_PUBLISH_MINUTE, LINKEDIN_TIMEZONE);
+    if (slot.getTime() <= after.getTime()) continue;
+    const weekKey = mondayWeekKey(parts);
+    if (countInWeek(weekKey) >= LINKEDIN_MAX_PER_WEEK) continue;
+    return slot;
+  }
+  throw new Error(`Could not find a LinkedIn publish slot within ${MAX_DAYS_AHEAD_LINKEDIN} days`);
+}
+
+// Counts every scheduled/publishing/published LinkedIn publish_target
+// (across every pipeline — normal and campaign/"blitz" alike, per Spec
+// P2's "every path" principle) to build the weekly counts
+// nextLinkedInPublishSlot needs, then picks the next open slot after now.
+export async function nextLinkedInSlot(db: typeof DbClient): Promise<Date> {
+  const rows = await db
     .select({ scheduledAt: publishTargets.scheduledAt })
     .from(publishTargets)
     .innerJoin(platformConnections, eq(publishTargets.platformConnectionId, platformConnections.id))
-    .innerJoin(contentItems, eq(publishTargets.contentItemId, contentItems.id))
     .where(
-      and(
-        eq(platformConnections.platform, "linkedin"),
-        campaign ? eq(contentItems.campaign, campaign) : isNull(contentItems.campaign),
-        inArray(publishTargets.status, ["scheduled", "publishing", "published"]),
-      ),
-    )
-    .orderBy(desc(publishTargets.scheduledAt))
-    .limit(1);
-  return pickDailyCadenceSlot(latest?.scheduledAt ?? null, new Date());
-}
+      and(eq(platformConnections.platform, "linkedin"), inArray(publishTargets.status, ["scheduled", "publishing", "published"])),
+    );
 
-export function nextLinkedInSlot(db: typeof DbClient): Promise<Date> {
-  return nextLinkedInDailySlot(db, null);
+  const countsByWeek: Record<string, number> = {};
+  for (const row of rows) {
+    const weekKey = mondayWeekKey(localDateParts(row.scheduledAt, LINKEDIN_TIMEZONE));
+    countsByWeek[weekKey] = (countsByWeek[weekKey] ?? 0) + 1;
+  }
+  return nextLinkedInPublishSlot(new Date(), (weekKey) => countsByWeek[weekKey] ?? 0);
 }

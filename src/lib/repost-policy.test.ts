@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkRepostDistinctness, extractOpeningLine, isWithinLinkedInRepostGap } from "./repost-policy";
+import {
+  checkHookTypeNotRotated,
+  checkLinkedInPostLength,
+  checkOpeningLineRepeatsRecently,
+  checkRepostDistinctness,
+  extractOpeningLine,
+  isWithinLinkedInRepostGap,
+} from "./repost-policy";
 
 test("isWithinLinkedInRepostGap returns false when there's no prior post", () => {
   assert.equal(isWithinLinkedInRepostGap(null, new Date(), 60), false);
@@ -47,4 +54,43 @@ test("checkRepostDistinctness passes a forced repost with a genuinely different 
   const previous = { angle: "cost efficiency", openingLine: "Placement affects clearance." };
   const candidate = { angle: "installation timeline", openingLine: "Most remodels underestimate lead time." };
   assert.deepEqual(checkRepostDistinctness(candidate, previous), []);
+});
+
+// Spec P4 soft quality checks.
+
+test("checkLinkedInPostLength flags a post shorter than the 600-900 target", () => {
+  const reasons = checkLinkedInPostLength("Too short.");
+  assert.equal(reasons.length, 1);
+  assert.match(reasons[0]!, /outside the 600-900 target/);
+});
+
+test("checkLinkedInPostLength flags a post longer than the 600-900 target", () => {
+  const reasons = checkLinkedInPostLength("x".repeat(901));
+  assert.equal(reasons.length, 1);
+});
+
+test("checkLinkedInPostLength passes a post inside the 600-900 target", () => {
+  assert.deepEqual(checkLinkedInPostLength("x".repeat(700)), []);
+});
+
+test("checkOpeningLineRepeatsRecently flags a case-insensitive repeat", () => {
+  const reasons = checkOpeningLineRepeatsRecently("Placement affects clearance.", [
+    "Something else.",
+    "PLACEMENT AFFECTS CLEARANCE.",
+  ]);
+  assert.equal(reasons.length, 1);
+});
+
+test("checkOpeningLineRepeatsRecently passes a genuinely new opening", () => {
+  assert.deepEqual(checkOpeningLineRepeatsRecently("A fresh opening line.", ["Something else."]), []);
+});
+
+test("checkHookTypeNotRotated flags repeating the most recent post's hook type", () => {
+  const reasons = checkHookTypeNotRotated("question", "question");
+  assert.equal(reasons.length, 1);
+});
+
+test("checkHookTypeNotRotated passes a rotated hook type, or when there's no prior post", () => {
+  assert.deepEqual(checkHookTypeNotRotated("stat", "question"), []);
+  assert.deepEqual(checkHookTypeNotRotated("question", null), []);
 });

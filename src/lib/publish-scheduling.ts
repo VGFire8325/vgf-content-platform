@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import type { db as DbClient } from "@/db/client";
 import { contentItems, platformConnections, publishTargets } from "@/db/schema";
 import { enqueueJob } from "@/lib/jobs";
-import { nextFacebookSlot, nextLinkedInDailySlot, nextPinterestSlot } from "@/lib/scheduling";
+import { nextFacebookSlot, nextLinkedInSlot, nextPinterestSlot } from "@/lib/scheduling";
 
 type ContentItemRow = typeof contentItems.$inferSelect;
 type AutoSchedulePlatform = "pinterest" | "facebook" | "linkedin";
@@ -39,16 +39,17 @@ export async function scheduleApprovedItem(db: typeof DbClient, item: ContentIte
     return;
   }
 
-  // LinkedIn posts the day after approval (see nextLinkedInDailySlot's
-  // doc comment in scheduling.ts); a campaign-tagged item (e.g. the
-  // evergreen-backlog "blitz") gets that same cadence scoped to its own
-  // campaign, independent of the normal (campaign: null) pipeline.
+  // LinkedIn publishes into the Tue/Wed/Thu 8:30-10:30 America/New_York
+  // window, capped at 3/week platform-wide (see nextLinkedInSlot's doc
+  // comment in scheduling.ts) — applied the same way regardless of
+  // which pipeline (normal or a campaign like the evergreen "blitz")
+  // the item came from.
   const scheduledAt =
     item.platform === "pinterest"
       ? await nextPinterestSlot(db)
       : item.platform === "facebook"
         ? await nextFacebookSlot(db)
-        : await nextLinkedInDailySlot(db, item.campaign);
+        : await nextLinkedInSlot(db);
   const [target] = await db
     .insert(publishTargets)
     .values({ contentItemId: item.id, platformConnectionId: connection.id, scheduledAt, status: "scheduled" })

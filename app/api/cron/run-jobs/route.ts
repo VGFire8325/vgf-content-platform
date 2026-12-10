@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne } from "drizzle-orm";
 import { db } from "@/db/client";
 import {
   articleExtractions,
@@ -11,6 +11,7 @@ import {
   platformEnum,
   publishLog,
   publishTargets,
+  publishTargetStatusEnum,
 } from "@/db/schema";
 import type Anthropic from "@anthropic-ai/sdk";
 import { APIError } from "@anthropic-ai/sdk";
@@ -23,6 +24,7 @@ import {
   generatePlatformContent,
   groundPosts,
   writeAltTextForAsset,
+  type LinkedInGenerationContext,
   type LinkedinPost,
   type PlatformPost,
 } from "@/lib/generation";
@@ -37,12 +39,23 @@ import { createPin, findOrCreateBoard } from "@/lib/platforms/pinterest";
 import { selectAssetForArticle, selectAssetsForArticle, type ArticleMatchContext } from "@/lib/assets";
 import {
   DEFAULT_LINKEDIN_REPOST_GAP_DAYS,
+  checkHookTypeNotRotated,
+  checkOpeningLineRepeatsRecently,
   checkRepostDistinctness,
+  checkLinkedInPostLength,
   extractOpeningLine,
   isWithinLinkedInRepostGap,
 } from "@/lib/repost-policy";
 import { renderInstagramSlide, renderPinterestPin, resolveImageSrc } from "@/lib/render";
-import { inferAudienceTag, inferFormatTag, inferHookType, inferTopicTag, platformFitForArticle } from "@/lib/tagging";
+import {
+  inferAudienceTag,
+  inferFormatTag,
+  inferHookType,
+  inferPinterestBoard,
+  inferTopicTag,
+  platformFitForArticle,
+  resolvePinterestBoard,
+} from "@/lib/tagging";
 import type { PinterestTemplateId } from "@/lib/templates/pinterest";
 import { uploadRenderedImage } from "@/lib/storage";
 import { readSecret } from "@/lib/vault";
@@ -175,7 +188,19 @@ function primaryTextForPost(platform: Platform, post: PlatformPost): string {
 // reached Review for this article/platform does, published or not.
 const REPOST_HISTORY_STATUSES: ContentItemStatus[] = ["in_review", "approved", "scheduled", "published", "failed"];
 
-async function mostRecentLinkedInPost(articleId: string, campaign: string | null) {
+// Spec P2 (Dec 2026 review): deliberately NOT scoped by `campaign`. The
+// old version matched nextLinkedInDailySlot's per-campaign scoping, but
+// that conflated two different concerns — cadence/throughput (where
+// independent per-campaign scheduling is legitimate) with duplicate-
+// content safety (where it isn't). Scoping the safety check by campaign
+// meant the normal pipeline and a campaign stream like the evergreen
+// "blitz" could never see each other's post history, so the same
+// article could get posted once by each stream with nothing to stop it
+// — confirmed in production (e.g. "best-electric-fireplace-brands" via
+// evergreen_blitz, then again via the normal pipeline weeks later).
+// This now checks every campaign for the article, so the gap applies to
+// LinkedIn as a whole regardless of which internal pipeline is asking.
+async function mostRecentLinkedInPost(articleId: string) {
   const [row] = await db
     .select()
     .from(contentItems)
@@ -183,13 +208,74 @@ async function mostRecentLinkedInPost(articleId: string, campaign: string | null
       and(
         eq(contentItems.articleId, articleId),
         eq(contentItems.platform, "linkedin"),
-        campaign ? eq(contentItems.campaign, campaign) : isNull(contentItems.campaign),
         inArray(contentItems.status, REPOST_HISTORY_STATUSES),
       ),
     )
     .orderBy(desc(contentItems.createdAt))
     .limit(1);
   return row;
+}
+
+// Spec P2's publish-time defense-in-depth (see the call site in
+// runPublishPost): the earliest non-canceled LinkedIn publish for this
+// article other than `excludeContentItemId` that either already
+// published, or is scheduled no later than `notAfter` — i.e. the one
+// that should win if two publish_targets for the same article are both
+// still live. Excludes the item being published itself, not just the
+// one target, so a content_item with more than one publish_targets row
+// can't match its own history.
+const LINKEDIN_LIVE_PUBLISH_STATUSES: (typeof publishTargetStatusEnum.enumValues)[number][] = [
+  "scheduled",
+  "publishing",
+  "published",
+  "failed_retrying",
+];
+
+async function findEarlierLinkedInPublishForArticle(articleId: string, excludeContentItemId: string, notAfter: Date) {
+  const rows = await db
+    .select({
+      publishTargetId: publishTargets.id,
+      contentItemId: contentItems.id,
+      createdAt: contentItems.createdAt,
+      status: publishTargets.status,
+      scheduledAt: publishTargets.scheduledAt,
+    })
+    .from(publishTargets)
+    .innerJoin(contentItems, eq(publishTargets.contentItemId, contentItems.id))
+    .where(
+      and(
+        eq(contentItems.articleId, articleId),
+        eq(contentItems.platform, "linkedin"),
+        ne(contentItems.id, excludeContentItemId),
+        inArray(publishTargets.status, LINKEDIN_LIVE_PUBLISH_STATUSES),
+      ),
+    );
+  return rows.find((row) => row.status === "published" || row.scheduledAt.getTime() <= notAfter.getTime());
+}
+
+// Spec P4/P5 generation-time rotation context: the most recent LinkedIn
+// post's hook type, plus every opening line posted/queued in the last
+// 30 days — across every article and every pipeline, since hook/opening
+// variety is a LinkedIn-feed-wide concern, not an article-specific one.
+async function recentLinkedInGenerationContext(now: Date): Promise<{ lastHookType: string | null; recentOpeningLines: string[] }> {
+  const since = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+  const rows = await db
+    .select({ hookType: contentItems.hookType, copyFields: contentItems.copyFields })
+    .from(contentItems)
+    .where(
+      and(
+        eq(contentItems.platform, "linkedin"),
+        inArray(contentItems.status, REPOST_HISTORY_STATUSES),
+        gte(contentItems.createdAt, since),
+      ),
+    )
+    .orderBy(desc(contentItems.createdAt))
+    .limit(10);
+  const recentOpeningLines = rows
+    .map((row) => (row.copyFields as { postText?: string }).postText)
+    .filter((text): text is string => Boolean(text))
+    .map((text) => extractOpeningLine(text));
+  return { lastHookType: rows[0]?.hookType ?? null, recentOpeningLines };
 }
 
 async function runGenerateContent(job: Job) {
@@ -214,14 +300,27 @@ async function runGenerateContent(job: Job) {
     throw new NonRetryableJobError(`Extraction ${extractionId} not found`);
   }
 
-  // Spec 2 no-repeat gate — LinkedIn only, scoped to the same pipeline
-  // stream (normal vs. a campaign like the evergreen "blitz") the same
-  // way nextLinkedInDailySlot already scopes cadence. A deliberate
-  // repost (forceRepost) skips the gate but still has to clear
-  // checkRepostDistinctness below once generated.
+  // Spec 4/P5: audience/content-type tags, inferred from the article —
+  // computed once per article/platform pair, not per post (every post
+  // generated from the same extraction describes the same article).
+  // Moved ahead of generation (it used to run after) so LinkedIn's
+  // audienceTag can be threaded into the prompt itself (Spec P4's
+  // "mix homeowner angles with trade" ask) rather than only being
+  // recorded after the fact.
+  const audienceTag = inferAudienceTag(extraction);
+  const topicTag = inferTopicTag(article, extraction);
+  const platformFit = optionalEnvBool("AUDIENCE_PLATFORM_PREFERENCE_ENABLED", true)
+    ? platformFitForArticle(platform, audienceTag, topicTag)
+    : null;
+
+  // Spec 2 / P2 no-repeat gate — LinkedIn only, checked across every
+  // pipeline for this article (see mostRecentLinkedInPost's comment). A
+  // deliberate repost (forceRepost) skips the gate but still has to
+  // clear checkRepostDistinctness below once generated.
   let priorLinkedInPost: ContentItemRow | undefined;
+  let linkedinContext: LinkedInGenerationContext | undefined;
   if (platform === "linkedin") {
-    priorLinkedInPost = await mostRecentLinkedInPost(articleId, campaign ?? null);
+    priorLinkedInPost = await mostRecentLinkedInPost(articleId);
     const gapDays = optionalEnvInt("LINKEDIN_REPOST_GAP_DAYS", DEFAULT_LINKEDIN_REPOST_GAP_DAYS);
     if (!forceRepost && isWithinLinkedInRepostGap(priorLinkedInPost?.createdAt ?? null, new Date(), gapDays)) {
       console.log(
@@ -234,18 +333,26 @@ async function runGenerateContent(job: Job) {
       );
       return;
     }
+    const recent = await recentLinkedInGenerationContext(new Date());
+    linkedinContext = { audienceTag, ...recent };
   }
 
   const { ANTHROPIC_API_KEY } = requireEnv("ANTHROPIC_API_KEY");
   const client = createAnthropicClient(ANTHROPIC_API_KEY);
 
-  const posts = await generatePlatformContent(client, platform, article.title, {
-    coreSubject: extraction.coreSubject,
-    audience: extraction.audience,
-    searchIntent: extraction.searchIntent,
-    keyTakeaways: extraction.keyTakeaways as string[],
-    supportedClaims: extraction.supportedClaims as string[],
-  }).catch(rethrowIfUnretryableModelError);
+  const posts = await generatePlatformContent(
+    client,
+    platform,
+    article.title,
+    {
+      coreSubject: extraction.coreSubject,
+      audience: extraction.audience,
+      searchIntent: extraction.searchIntent,
+      keyTakeaways: extraction.keyTakeaways as string[],
+      supportedClaims: extraction.supportedClaims as string[],
+    },
+    linkedinContext,
+  ).catch(rethrowIfUnretryableModelError);
 
   const flaggedClaimsByPost = await groundPosts(
     client,
@@ -257,26 +364,30 @@ async function runGenerateContent(job: Job) {
   // Spec 2: a forced repost must land on a different angle and opening
   // line than the post it's repeating — flagged for a reviewer to check
   // rather than silently dropped or auto-rewritten, same as the
-  // Pinterest quality gate below.
-  const repostFlagsByPost: string[][] = posts.map(() => []);
+  // Pinterest quality gate below. Spec P4: every LinkedIn post (forced
+  // repost or not) also gets the length/opening-repeat/hook-rotation
+  // soft checks, same flag-don't-block pattern.
+  const qualityFlagsByPost: string[][] = posts.map(() => []);
   if (platform === "linkedin" && forceRepost && priorLinkedInPost) {
     const previousCopy = priorLinkedInPost.copyFields as { postText: string; angle: string };
     const previous = { angle: previousCopy.angle, openingLine: extractOpeningLine(previousCopy.postText) };
     posts.forEach((post, i) => {
       const p = post as LinkedinPost;
       const candidate = { angle: p.angle, openingLine: extractOpeningLine(p.postText) };
-      repostFlagsByPost[i] = checkRepostDistinctness(candidate, previous);
+      qualityFlagsByPost[i]!.push(...checkRepostDistinctness(candidate, previous));
     });
   }
-
-  // Spec 4: audience/content-type tags, inferred from the article —
-  // computed once per article/platform pair, not per post (every post
-  // generated from the same extraction describes the same article).
-  const audienceTag = inferAudienceTag(extraction);
-  const topicTag = inferTopicTag(article, extraction);
-  const platformFit = optionalEnvBool("AUDIENCE_PLATFORM_PREFERENCE_ENABLED", true)
-    ? platformFitForArticle(platform, audienceTag, topicTag)
-    : null;
+  if (platform === "linkedin" && linkedinContext) {
+    posts.forEach((post, i) => {
+      const p = post as LinkedinPost;
+      const openingLine = extractOpeningLine(p.postText);
+      qualityFlagsByPost[i]!.push(
+        ...checkLinkedInPostLength(p.postText),
+        ...checkOpeningLineRepeatsRecently(openingLine, linkedinContext!.recentOpeningLines ?? []),
+        ...checkHookTypeNotRotated(inferHookType(openingLine), linkedinContext!.lastHookType ?? null),
+      );
+    });
+  }
 
   const contentType = CONTENT_TYPE_BY_PLATFORM[platform];
   const insertedItems = await db
@@ -284,11 +395,18 @@ async function runGenerateContent(job: Job) {
     .values(
       posts.map((post, i) => {
         const primaryText = primaryTextForPost(platform, post);
+        // Spec P7: Pinterest's board is always one of the 7 fixed,
+        // consolidated boards (src/lib/tagging.ts), not the model's own
+        // free-text suggestion — overridden here rather than loosening
+        // the generation prompt/schema, so this can't regress even if
+        // the model ignores instructions.
+        const boardOverride =
+          platform === "pinterest" ? { suggestedBoard: inferPinterestBoard(article.tags) } : {};
         return {
           articleId: article.id,
           platform,
           contentType,
-          copyFields: { ...post, flaggedClaims: flaggedClaimsByPost[i] ?? [] },
+          copyFields: { ...post, ...boardOverride, flaggedClaims: flaggedClaimsByPost[i] ?? [] },
           status: "in_review" as const,
           campaign: campaign ?? null,
           audienceTag,
@@ -301,7 +419,7 @@ async function runGenerateContent(job: Job) {
           // hook) varies post to post, unlike the article-level tags.
           formatTag: inferFormatTag(contentType, primaryText),
           hookType: inferHookType(extractOpeningLine(primaryText)),
-          qualityFlags: repostFlagsByPost[i] ?? [],
+          qualityFlags: qualityFlagsByPost[i] ?? [],
         };
       }),
     )
@@ -718,6 +836,44 @@ async function runPublishPost(job: Job) {
   const [article] = await db.select().from(articles).where(eq(articles.id, item.articleId)).limit(1);
   if (!article) throw new NonRetryableJobError(`article ${item.articleId} not found`);
 
+  // Spec P2 defense-in-depth: the generation-time no-repeat gate
+  // (mostRecentLinkedInPost above) stops a fresh duplicate from being
+  // generated, but a large pre-existing backlog of content_items created
+  // before that gate (or before this cross-campaign fix) can still each
+  // have their own publish_targets row queued up — nothing earlier in
+  // the pipeline re-checks that at publish time. This is the last line
+  // of defense: if another LinkedIn publish for the same article already
+  // went out, or is queued to go out first, within the repost gap,
+  // cancel (never delete) this redundant one instead of posting it
+  // again.
+  if (item.platform === "linkedin") {
+    const gapDays = optionalEnvInt("LINKEDIN_REPOST_GAP_DAYS", DEFAULT_LINKEDIN_REPOST_GAP_DAYS);
+    const earlier = await findEarlierLinkedInPublishForArticle(article.id, item.id, target.scheduledAt);
+    if (earlier && isWithinLinkedInRepostGap(earlier.createdAt, new Date(), gapDays)) {
+      await db.update(publishTargets).set({ status: "canceled" }).where(eq(publishTargets.id, target.id));
+      await db.insert(publishLog).values({
+        publishTargetId: target.id,
+        eventType: "canceled",
+        detail: {
+          reason: "duplicate_linkedin_post_within_repost_gap",
+          keptPublishTargetId: earlier.publishTargetId,
+          keptContentItemId: earlier.contentItemId,
+        },
+      });
+      console.log(
+        JSON.stringify({
+          event: "linkedin_duplicate_canceled_at_publish",
+          articleId: article.id,
+          canceledContentItemId: item.id,
+          canceledPublishTargetId: target.id,
+          keptContentItemId: earlier.contentItemId,
+          keptPublishTargetId: earlier.publishTargetId,
+        }),
+      );
+      return;
+    }
+  }
+
   // Proactive refresh: a publish never goes out on a token that's
   // already within 24h of expiry — refresh now rather than waiting for
   // the publish itself to fail with an auth error. Best-effort: a
@@ -762,8 +918,16 @@ async function runPublishPost(job: Job) {
         throw new Error("No rendered image for this pin yet — publish ran before render_image finished");
       }
       const copy = item.copyFields as { title: string; description: string; altText: string; suggestedBoard: string };
-      const boardPrivacy = copy.suggestedBoard === PINTEREST_TEST_BOARD_NAME ? "SECRET" : undefined;
-      const boardId = await findOrCreateBoard(accessToken, copy.suggestedBoard, boardPrivacy);
+      const isTestBoard = copy.suggestedBoard === PINTEREST_TEST_BOARD_NAME;
+      // Spec P7 defensive clamp: a legacy item generated before this
+      // fix, or a reviewer's free-text edit, could still carry a board
+      // name outside the fixed list — resolved to the nearest fixed
+      // board rather than trusting it verbatim, same "never let a
+      // near-miss create a new board" goal as sanitizeBoardName. The
+      // manual test-board escape hatch is left untouched.
+      const boardName = isTestBoard ? copy.suggestedBoard : resolvePinterestBoard(copy.suggestedBoard, article.tags);
+      const boardPrivacy = isTestBoard ? "SECRET" : undefined;
+      const boardId = await findOrCreateBoard(accessToken, boardName, boardPrivacy);
       const pinLink = withPinterestUtm(link, item.id);
       destination = {
         url: pinLink,
