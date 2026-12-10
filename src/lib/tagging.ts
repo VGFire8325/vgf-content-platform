@@ -69,6 +69,50 @@ export function inferTopicTag(
   return "buying_guide";
 }
 
+// Fixed Pinterest board list (Spec P7, Dec 2026 review): reuses
+// Shopify's own fixed blog category taxonomy (BLOG_CATEGORY_TAGS in
+// src/lib/assets.ts) rather than inventing a separate 6-8 name list —
+// it's already the right size and every article already carries one of
+// these tags. Replaces the old free-text suggestedBoard, which let
+// findOrCreateBoard (src/lib/platforms/pinterest.ts) create a brand new
+// board on every near-miss name and ended up spreading 62 pins across
+// 35+ boards.
+export const PINTEREST_BOARDS = [
+  "Brands",
+  "Comparisons",
+  "Getting Started",
+  "Installation",
+  "Ownership & Maintenance",
+  "Room & Space",
+  "Style & Decor",
+] as const;
+
+export type PinterestBoard = (typeof PINTEREST_BOARDS)[number];
+
+const DEFAULT_PINTEREST_BOARD: PinterestBoard = "Getting Started";
+
+// Deterministic, same "cheap heuristic, editable by a reviewer" design
+// as the rest of this file — maps an article's own Shopify category tag
+// onto the matching fixed board, falling back to a sensible default
+// for articles with none of these tags.
+export function inferPinterestBoard(articleTags: string[]): PinterestBoard {
+  const normalized = new Set(articleTags.map((t) => t.toLowerCase()));
+  for (const board of PINTEREST_BOARDS) {
+    if (normalized.has(board.toLowerCase())) return board;
+  }
+  return DEFAULT_PINTEREST_BOARD;
+}
+
+// Defensive clamp for anywhere a board name might not already be one of
+// the fixed list — a reviewer's free-text edit, or a legacy item
+// generated before this fix — so findOrCreateBoard is never called with
+// anything but one of the 7 consolidated boards.
+export function resolvePinterestBoard(suggested: string, articleTags: string[]): PinterestBoard {
+  const normalized = suggested.trim().toLowerCase();
+  const match = PINTEREST_BOARDS.find((board) => board.toLowerCase() === normalized);
+  return match ?? inferPinterestBoard(articleTags);
+}
+
 // Topic alone decides the LinkedIn lean (comparison/buying-guide/trade
 // articles, per the spec's own wording); audience only comes in for the
 // Pinterest lean, where it's combined with topic. That leaves one

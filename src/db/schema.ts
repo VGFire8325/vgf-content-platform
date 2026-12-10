@@ -647,6 +647,9 @@ export const appHeartbeat = pgTable("app_heartbeat", {
 // posts failed or nothing was pending) — a crash before that point
 // leaves it untouched, so the next daily tick retries rather than
 // waiting out a full interval on a run that never actually happened.
+// Spec P9 (2026-12): RLS enabled with zero policies, same standard
+// lockdown as every other internal-only table (see migration 0020) —
+// this was the one table flagged in the Dec review as missing it.
 export const jobRunState = pgTable("job_run_state", {
   jobName: text("job_name").primaryKey(),
   lastRunAt: timestamp("last_run_at", { withTimezone: true }),

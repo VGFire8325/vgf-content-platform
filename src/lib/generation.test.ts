@@ -5,6 +5,7 @@ import {
   POST_SCHEMA_BY_PLATFORM,
   POSTS_PER_PLATFORM,
   altTextResultSchema,
+  buildLinkedInGuidance,
   capPostsToPlatformLimit,
   claimBearingText,
   normalizeGeneratedPostsInput,
@@ -210,4 +211,26 @@ test("normalizeGeneratedPostsInput leaves posts as-is when the string parses to 
   // plain string, not an object — nothing sensible to wrap, so this is
   // left for the schema to reject with a clear error.
   assert.equal(normalized.posts, input.posts);
+});
+
+// Spec P4/P5 LinkedIn generation-context guidance.
+
+test("buildLinkedInGuidance returns nothing with no context", () => {
+  assert.equal(buildLinkedInGuidance(undefined), "");
+});
+
+test("buildLinkedInGuidance tells the model to rotate away from the most recent hook type", () => {
+  const guidance = buildLinkedInGuidance({ lastHookType: "question" });
+  assert.match(guidance, /"question"-style hook/);
+});
+
+test("buildLinkedInGuidance lists recent opening lines to avoid", () => {
+  const guidance = buildLinkedInGuidance({ recentOpeningLines: ["How much does it cost?", "Most remodels stall here."] });
+  assert.match(guidance, /How much does it cost\?/);
+  assert.match(guidance, /Most remodels stall here\./);
+});
+
+test("buildLinkedInGuidance adds homeowner framing only when the article's audience tag is homeowner", () => {
+  assert.match(buildLinkedInGuidance({ audienceTag: "homeowner" }), /primary audience is homeowners/);
+  assert.doesNotMatch(buildLinkedInGuidance({ audienceTag: "trade" }), /primary audience is homeowners/);
 });

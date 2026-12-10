@@ -10,7 +10,7 @@
 // Run with:
 //   DATABASE_URL=... SHOPIFY_SHOP_DOMAIN=... SHOPIFY_BLOG_HANDLE=... \
 //     npx tsx scripts/dry-run.ts
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { db } from "../src/db/client";
 import { articleExtractions, articles, assetLibrary, contentAssets, contentItems, jobs } from "../src/db/schema";
 import { articlePublicUrl, withLinkedInUtm, withPinterestUtm } from "../src/lib/article-url";
@@ -21,7 +21,11 @@ import { DEFAULT_LINKEDIN_REPOST_GAP_DAYS, isWithinLinkedInRepostGap } from "../
 
 const REPOST_HISTORY_STATUSES = ["in_review", "approved", "scheduled", "published", "failed"] as const;
 
-async function mostRecentLinkedInPost(articleId: string, campaign: string | null) {
+// Mirrors mostRecentLinkedInPost in app/api/cron/run-jobs/route.ts
+// (Spec P2) — checked across every campaign for the article, not
+// scoped to the job's own campaign, so this preview matches what the
+// real gate actually does.
+async function mostRecentLinkedInPost(articleId: string) {
   const [row] = await db
     .select()
     .from(contentItems)
@@ -29,7 +33,6 @@ async function mostRecentLinkedInPost(articleId: string, campaign: string | null
       and(
         eq(contentItems.articleId, articleId),
         eq(contentItems.platform, "linkedin"),
-        campaign ? eq(contentItems.campaign, campaign) : isNull(contentItems.campaign),
         inArray(contentItems.status, REPOST_HISTORY_STATUSES),
       ),
     )
@@ -47,7 +50,7 @@ async function reportPendingGeneration() {
   }
   const gapDays = optionalEnvInt("LINKEDIN_REPOST_GAP_DAYS", DEFAULT_LINKEDIN_REPOST_GAP_DAYS);
   for (const job of pendingJobs) {
-    const { articleId, platform, campaign, forceRepost } = job.payload as {
+    const { articleId, platform, forceRepost } = job.payload as {
       articleId: string;
       platform: string;
       campaign?: string;
@@ -59,7 +62,7 @@ async function reportPendingGeneration() {
       console.log(`  WOULD GENERATE: ${label}`);
       continue;
     }
-    const prior = await mostRecentLinkedInPost(articleId, campaign ?? null);
+    const prior = await mostRecentLinkedInPost(articleId);
     if (!forceRepost && isWithinLinkedInRepostGap(prior?.createdAt ?? null, new Date(), gapDays)) {
       console.log(`  WOULD SKIP (no-repeat gap): ${label} — previous post ${prior!.createdAt.toISOString()}, gap ${gapDays}d`);
     } else {

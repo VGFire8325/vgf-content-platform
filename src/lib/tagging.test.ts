@@ -1,6 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { inferAudienceTag, inferFormatTag, inferHookType, inferTopicTag, platformFitForArticle } from "./tagging";
+import {
+  PINTEREST_BOARDS,
+  inferAudienceTag,
+  inferFormatTag,
+  inferHookType,
+  inferPinterestBoard,
+  inferTopicTag,
+  platformFitForArticle,
+  resolvePinterestBoard,
+} from "./tagging";
 
 test("inferAudienceTag tags a contractor-facing article as trade", () => {
   assert.equal(inferAudienceTag({ audience: "contractors and remodelers planning an install" }), "trade");
@@ -123,4 +132,28 @@ test("inferHookType tags a bold-claim opening", () => {
 
 test("inferHookType falls back to other for plain statements", () => {
   assert.equal(inferHookType("Electric fireplaces come in a range of sizes and finishes."), "other");
+});
+
+// Spec P7 fixed Pinterest board list.
+
+test("inferPinterestBoard maps an article's own category tag to the matching board", () => {
+  assert.equal(inferPinterestBoard(["Comparisons", "Electric"]), "Comparisons");
+  assert.equal(inferPinterestBoard(["installation"]), "Installation");
+});
+
+test("inferPinterestBoard falls back to a default when no category tag matches", () => {
+  assert.equal(inferPinterestBoard(["Electric", "Modern"]), "Getting Started");
+  assert.equal(inferPinterestBoard([]), "Getting Started");
+});
+
+test("resolvePinterestBoard keeps an already-valid fixed board name, case-insensitively", () => {
+  assert.equal(resolvePinterestBoard("comparisons", ["Installation"]), "Comparisons");
+});
+
+test("resolvePinterestBoard falls back to inferring from article tags for a free-text name", () => {
+  assert.equal(resolvePinterestBoard("Electric Fireplace Ideas", ["Room & Space"]), "Room & Space");
+});
+
+test("PINTEREST_BOARDS has 6-8 consolidated boards, per Spec P7", () => {
+  assert.ok(PINTEREST_BOARDS.length >= 6 && PINTEREST_BOARDS.length <= 8);
 });

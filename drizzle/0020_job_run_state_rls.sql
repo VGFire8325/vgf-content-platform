@@ -1,0 +1,12 @@
+-- Spec P9 (Dec 2026 review): job_run_state had RLS off (flagged in the
+-- review as "his call" — security, not urgent). This follows the
+-- standard pattern used by every other internal-only table in this
+-- schema (per 0002/0007/0009's comments): RLS enabled, zero policies,
+-- so anon/authenticated API access is blocked outright. This app's own
+-- DATABASE_URL role bypasses RLS (it isn't anon/authenticated), so this
+-- keeps the app's own reads/writes to job_run_state working exactly as
+-- before — only external API access through PostgREST changes.
+-- Deliberately NOT the app_heartbeat exception (0012): that table is
+-- meant to be read by an external monitor, job_run_state is purely
+-- internal bookkeeping with no such need.
+ALTER TABLE "job_run_state" ENABLE ROW LEVEL SECURITY;

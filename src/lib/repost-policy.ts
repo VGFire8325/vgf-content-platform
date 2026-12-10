@@ -36,6 +36,36 @@ export function extractOpeningLine(postText: string): string {
   return firstLine || trimmed;
 }
 
+// Spec P4 (Dec 2026 review) soft quality checks for every newly
+// generated LinkedIn post, not just a forced repost — flagged for a
+// reviewer to see, same "flag, don't silently drop or auto-fix"
+// pattern as checkRepostDistinctness below, since the model's own
+// character counting and hook/opening choices aren't reliable enough to
+// hard-enforce with a retry loop.
+
+export const LINKEDIN_POST_LENGTH_TARGET = { min: 600, max: 900 };
+
+export function checkLinkedInPostLength(postText: string): string[] {
+  const length = postText.trim().length;
+  if (length < LINKEDIN_POST_LENGTH_TARGET.min || length > LINKEDIN_POST_LENGTH_TARGET.max) {
+    return [`LinkedIn post is ${length} characters, outside the ${LINKEDIN_POST_LENGTH_TARGET.min}-${LINKEDIN_POST_LENGTH_TARGET.max} target`];
+  }
+  return [];
+}
+
+export function checkOpeningLineRepeatsRecently(openingLine: string, recentOpeningLines: string[]): string[] {
+  const normalized = openingLine.trim().toLowerCase();
+  const repeats = recentOpeningLines.some((line) => line.trim().toLowerCase() === normalized);
+  return repeats ? ["LinkedIn post's opening line repeats one used within the last 30 days"] : [];
+}
+
+export function checkHookTypeNotRotated(hookType: string, lastHookType: string | null): string[] {
+  if (lastHookType && hookType === lastHookType) {
+    return [`LinkedIn post's hook type ("${hookType}") repeats the most recent post's — rotate to a different hook type`];
+  }
+  return [];
+}
+
 export interface RepostDistinctness {
   angle: string;
   openingLine: string;

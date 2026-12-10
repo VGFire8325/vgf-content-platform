@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PINTEREST_SCHEDULE_START_HOUR_UTC, pickDailyCadenceSlot, pickFacebookSlot, pickPinterestSlot } from "./scheduling";
+import {
+  LINKEDIN_MAX_PER_WEEK,
+  PINTEREST_SCHEDULE_START_HOUR_UTC,
+  nextLinkedInPublishSlot,
+  pickFacebookSlot,
+  pickPinterestSlot,
+  zonedTimeToUtc,
+} from "./scheduling";
 
 test("pickPinterestSlot uses the start date when nothing is scheduled yet", () => {
   const start = new Date("2026-08-06T00:00:00Z");
@@ -66,26 +73,37 @@ test("pickFacebookSlot never lands in the past after a long gap", () => {
   assert.equal(slot.getTime(), now.getTime() + 60 * 60 * 1000);
 });
 
-// LinkedIn's normal (non-campaign) pipeline and each one-off campaign
-// share this same daily-cadence logic (see scheduling.ts), each scoped
-// to its own set of posts so they never push each other's schedule
-// around.
-test("pickDailyCadenceSlot schedules tomorrow when nothing has posted yet", () => {
-  const now = new Date("2026-09-01T12:00:00Z");
-  const slot = pickDailyCadenceSlot(null, now);
-  assert.equal(slot.toISOString(), "2026-09-02T12:00:00.000Z");
+// LinkedIn publish window (Spec P1) — Tue/Wed/Thu, 8:30-10:30
+// America/New_York, capped at 3/week, platform-wide across every
+// pipeline. zonedTimeToUtc is exercised across both US DST regimes so a
+// hardcoded UTC offset couldn't silently pass.
+
+test("zonedTimeToUtc converts a summer (EDT, UTC-4) wall-clock time correctly", () => {
+  const instant = zonedTimeToUtc(2026, 8, 6, 9, 0, "America/New_York");
+  assert.equal(instant.toISOString(), "2026-08-06T13:00:00.000Z");
 });
 
-test("pickDailyCadenceSlot schedules 1 day after the last post", () => {
-  const last = new Date("2026-09-02T12:00:00Z");
-  const now = new Date("2026-09-02T18:00:00Z");
-  const slot = pickDailyCadenceSlot(last, now);
-  assert.equal(slot.toISOString(), "2026-09-03T12:00:00.000Z");
+test("zonedTimeToUtc converts a winter (EST, UTC-5) wall-clock time correctly", () => {
+  const instant = zonedTimeToUtc(2026, 1, 15, 9, 0, "America/New_York");
+  assert.equal(instant.toISOString(), "2026-01-15T14:00:00.000Z");
 });
 
-test("pickDailyCadenceSlot never lands in the past after a long gap", () => {
-  const last = new Date("2026-08-01T12:00:00Z");
-  const now = new Date("2026-09-01T00:00:00Z");
-  const slot = pickDailyCadenceSlot(last, now);
-  assert.ok(slot.getTime() > now.getTime());
+test("nextLinkedInPublishSlot finds the next Tue/Wed/Thu at the fixed 9am ET slot", () => {
+  // 2026-08-03 is a Monday; the next eligible day is Tuesday 2026-08-04.
+  const after = zonedTimeToUtc(2026, 8, 3, 12, 0, "America/New_York");
+  const slot = nextLinkedInPublishSlot(after, () => 0);
+  assert.equal(slot.toISOString(), "2026-08-04T13:00:00.000Z");
+});
+
+test("nextLinkedInPublishSlot skips Wed/Thu once the week already has 3 posts", () => {
+  // 2026-08-04/05/06 (Tue/Wed/Thu) fall in the week keyed "2026-08-03".
+  const after = zonedTimeToUtc(2026, 8, 3, 12, 0, "America/New_York");
+  const slot = nextLinkedInPublishSlot(after, (weekKey) => (weekKey === "2026-08-03" ? 3 : 0));
+  // Next week's Monday is 2026-08-10, so the next open day is Tuesday 2026-08-11.
+  assert.equal(slot.toISOString(), "2026-08-11T13:00:00.000Z");
+});
+
+test("nextLinkedInPublishSlot throws rather than looping forever if every week is full", () => {
+  const after = zonedTimeToUtc(2026, 8, 3, 12, 0, "America/New_York");
+  assert.throws(() => nextLinkedInPublishSlot(after, () => LINKEDIN_MAX_PER_WEEK), /Could not find a LinkedIn publish slot/);
 });

@@ -118,7 +118,10 @@ export function normalizeGeneratedPostsInput(input: unknown): unknown {
 }
 
 const PLATFORM_INSTRUCTIONS: Record<Platform, string> = {
-  pinterest: `Generate exactly one Pinterest pin concept for this article.
+  pinterest: `Generate exactly one Pinterest pin concept for this article,
+written for the homeowner researching this for their own home — lead
+with their decision (what to buy, how to size it, how to use the
+space), never a trade/professional angle.
 
 Return:
 - title: the main search phrase in natural wording — how someone would
@@ -160,9 +163,17 @@ Brand voice: sophisticated, not salesy. Match the tone of these examples:
 contractors, remodelers, architects, designers, property managers. Do
 not summarize or copy the consumer article's intro — take a
 specification, installation, or project-planning angle a professional
-would actually care about. Return:
-- postText: the LinkedIn post body. Do not include a call-to-action
-  line, a link, or a URL — those are appended automatically after this.
+would actually care about. Most posts should lead with that trade
+angle, but vary the opening across posts — some should instead open
+from the homeowner's point of view (budget, look, livability) and
+connect it back to what a professional needs to know, rather than
+starting from the trade angle every single time.
+
+Return:
+- postText: the LinkedIn post body, roughly 600-900 characters. State
+  the practical point in the first two lines — don't bury it. Do not
+  include a call-to-action line, a link, or a URL — those are appended
+  automatically after this.
 - angle: one sentence naming which professional angle you took.
 - cta: one short, benefit-led call-to-action sentence (e.g. "See which
   placement fits your room" or "Compare the options before you
@@ -277,13 +288,49 @@ export function capPostsToPlatformLimit<T>(platform: Platform, posts: T[]): T[] 
 // anyway (see normalizeGeneratedPostsInput above).
 const POSTS_ARRAY_REMINDER = `\n\nWhen you call record_posts, "posts" must be an actual JSON array of post objects — never a JSON string, never markdown-fenced text, never a single object by itself.`;
 
+// Per-call context for LinkedIn generation only (Spec P4/P5, Dec 2026
+// review): the article's own audience lean, plus a little of this
+// article-independent LinkedIn history, so the model can actually vary
+// hooks/openings across posts instead of just being told to in the
+// abstract. All optional — a generation with none of this (e.g. the
+// very first LinkedIn post ever) still works, just without rotation
+// guidance to give.
+export interface LinkedInGenerationContext {
+  audienceTag?: "homeowner" | "trade";
+  lastHookType?: string | null;
+  recentOpeningLines?: string[];
+}
+
+export function buildLinkedInGuidance(context?: LinkedInGenerationContext): string {
+  if (!context) return "";
+  const parts: string[] = [];
+  if (context.lastHookType) {
+    parts.push(
+      `The most recent LinkedIn post opened with a "${context.lastHookType}"-style hook — open this one a different way (question, stat, how-to, bold-claim, or another style), not the same type again.`,
+    );
+  }
+  if (context.recentOpeningLines && context.recentOpeningLines.length > 0) {
+    parts.push(
+      `Do not reuse or closely echo any of these recent opening lines:\n${context.recentOpeningLines.map((l) => `- "${l}"`).join("\n")}`,
+    );
+  }
+  if (context.audienceTag === "homeowner") {
+    parts.push(
+      `This article's primary audience is homeowners, not trade professionals — open from the homeowner's practical concern (budget, look, livability), then connect it back to what a professional should know.`,
+    );
+  }
+  return parts.length > 0 ? `\n\n${parts.join("\n\n")}` : "";
+}
+
 export async function generatePlatformContent(
   client: Anthropic,
   platform: Platform,
   articleTitle: string,
   extraction: Extraction,
+  linkedinContext?: LinkedInGenerationContext,
 ): Promise<PlatformPost[]> {
-  const system = `${BRAND_CORE}\n\n${PLATFORM_INSTRUCTIONS[platform]}${POSTS_ARRAY_REMINDER}`;
+  const guidance = platform === "linkedin" ? buildLinkedInGuidance(linkedinContext) : "";
+  const system = `${BRAND_CORE}\n\n${PLATFORM_INSTRUCTIONS[platform]}${guidance}${POSTS_ARRAY_REMINDER}`;
   const result = await callStructuredTool(client, {
     system,
     userContent: buildArticleContext(articleTitle, extraction),
