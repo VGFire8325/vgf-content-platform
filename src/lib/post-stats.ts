@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { db as DbClient } from "@/db/client";
 import { contentItems, platformEnum, postStats, publishTargets } from "@/db/schema";
@@ -35,7 +35,11 @@ export interface PendingPostStat {
 // has no post_stats row for that milestone yet. A missed cron day just
 // means the post stays pending until it's eventually captured — there
 // is no recapture window to fall outside of, unlike the old
-// time-since-last-capture design this replaced.
+// time-since-last-capture design this replaced. A target the capture
+// routine has marked statsUnavailableAt (src/db/schema.ts — e.g. a
+// LinkedIn share that's permanently gone) is excluded outright: it
+// stays excluded for every future milestone too, not just the one
+// that failed, since there's nothing left to measure.
 export async function listPendingPostStats(db: DB, opts: { platform?: Platform | null; now?: Date } = {}): Promise<PendingPostStat[]> {
   const now = opts.now ?? new Date();
 
@@ -51,6 +55,7 @@ export async function listPendingPostStats(db: DB, opts: { platform?: Platform |
     .where(
       and(
         eq(publishTargets.status, "published"),
+        isNull(publishTargets.statsUnavailableAt),
         opts.platform ? eq(contentItems.platform, opts.platform) : undefined,
       ),
     );

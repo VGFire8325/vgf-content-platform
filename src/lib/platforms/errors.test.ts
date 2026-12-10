@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PlatformAuthError, PlatformValidationError, classifyLinkedInError, classifyMetaError, classifyPinterestError } from "./errors";
+import { LinkedInShareNotFoundError, PlatformAuthError, PlatformValidationError, classifyLinkedInError, classifyMetaError, classifyPinterestError } from "./errors";
 
 test("Pinterest 401 classifies as an auth error", () => {
   const err = classifyPinterestError(401, { code: 40, message: "Invalid token" });
@@ -94,4 +94,28 @@ test("LinkedIn 500 classifies as a plain (retryable) error", () => {
   const err = classifyLinkedInError(500, { message: "Internal error" });
   assert.ok(!(err instanceof PlatformAuthError));
   assert.ok(!(err instanceof PlatformValidationError));
+});
+
+// Confirmed live (2026-12-10) against the 6 production posts whose
+// shares LinkedIn can no longer find at all.
+test("LinkedIn's 'Unable to get activityIds' 400 classifies as LinkedInShareNotFoundError, a permanent failure", () => {
+  const err = classifyLinkedInError(400, {
+    message:
+      "Unable to get activityIds from any of the given shares. Either the shares/ugcPosts do not have corresponding activities or the organizational entity did not post them. request contained organizationalEntity: urn:li:organization:74542310, shareUrns: [urn:li:share:7500334108640706561] , ugcPostUrns: []",
+    status: 400,
+  });
+  assert.ok(err instanceof LinkedInShareNotFoundError);
+  assert.ok(err instanceof PlatformValidationError, "still IS-A validation error for any existing instanceof check");
+});
+
+test("a different LinkedIn 400 (a real request bug, not a gone share) stays a plain PlatformValidationError", () => {
+  const err = classifyLinkedInError(400, { message: "commentary is required" });
+  assert.ok(!(err instanceof LinkedInShareNotFoundError));
+  assert.ok(err instanceof PlatformValidationError);
+});
+
+test("LinkedIn 403 for a share-related call never classifies as LinkedInShareNotFoundError even if the message happens to mention shares", () => {
+  const err = classifyLinkedInError(403, { message: "Not enough permissions to view shares for this organization" });
+  assert.ok(err instanceof PlatformAuthError);
+  assert.ok(!(err instanceof LinkedInShareNotFoundError), "401/403 must keep retrying, never get classified as permanent");
 });
