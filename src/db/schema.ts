@@ -290,6 +290,21 @@ export const publishTargets = pgTable("publish_targets", {
   // Retry/backoff behavior driven by these two columns is defined in
   // docs/PHASE_0_PLAN.md §5 (Retry, failure, and auth-renewal policy).
   attemptCount: integer("attempt_count").notNull().default(0),
+  // 2026-12: set by the post-stats capture routine
+  // (src/lib/post-stats-capture.ts) when LinkedIn reports a share as
+  // permanently gone ("Unable to get activityIds from any of the
+  // given shares..." — the post itself was deleted/unpublished on
+  // LinkedIn's side, or the org no longer owns it; this is distinct
+  // from a 401/403/5xx/network failure, which keeps retrying as
+  // before). Once set, listPendingPostStats (src/lib/post-stats.ts)
+  // excludes this target from every future milestone permanently —
+  // there's nothing to measure and retrying it daily forever would
+  // just repeat the same rejection. Null means "still measurable" (the
+  // default, and the only state for every platform besides LinkedIn
+  // today). statsUnavailableReason is the normalized (URN-stripped)
+  // message, kept short for a reviewer glancing at this table.
+  statsUnavailableAt: timestamp("stats_unavailable_at", { withTimezone: true }),
+  statsUnavailableReason: text("stats_unavailable_reason"),
 });
 
 export const publishLog = pgTable("publish_log", {

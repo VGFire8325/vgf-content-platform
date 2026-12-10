@@ -3,6 +3,7 @@ import type { db as DbClient } from "@/db/client";
 import { contentItems, jobRunState, platformConnections, platformEnum, publishTargets } from "@/db/schema";
 import { getOrganizationShareStatistics } from "@/lib/platforms/linkedin";
 import { getPinAnalytics } from "@/lib/platforms/pinterest";
+import { LinkedInShareNotFoundError } from "@/lib/platforms/errors";
 import { readSecret } from "@/lib/vault";
 import type { IngestResult, Milestone } from "./post-stats";
 
@@ -61,6 +62,16 @@ function dateOnly(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
+// LinkedIn's "Unable to get activityIds..." message (and conceivably
+// others) embeds the exact share/organization URN it was asked about
+// — unique per post, so grouping on the raw message would never merge
+// two posts failing for the same underlying reason. Strips any
+// urn:li:<type>:<id> before a failure/skip is grouped or logged.
+const URN_PATTERN = /urn:li:[a-zA-Z]+:\d+/g;
+function normalizeFailureReason(reason: string): string {
+  return reason.replace(URN_PATTERN, "<urn>");
+}
+
 interface PendingPostStatJson {
   publishTargetId: string;
   platform: Platform;
@@ -91,6 +102,15 @@ async function loadCaptureDetails(db: DB, publishTargetIds: string[]): Promise<C
     .innerJoin(contentItems, eq(publishTargets.contentItemId, contentItems.id))
     .innerJoin(platformConnections, eq(publishTargets.platformConnectionId, platformConnections.id))
     .where(inArray(publishTargets.id, publishTargetIds));
+}
+
+// Permanently removes a target from every future pending list
+// (listPendingPostStats excludes anything with statsUnavailableAt
+// set) — only called for an error classified as permanent (currently
+// just LinkedInShareNotFoundError), never for a 401/403/5xx/network
+// failure, which must keep retrying.
+async function markStatsUnavailable(db: DB, publishTargetId: string, reason: string, now: Date): Promise<void> {
+  await db.update(publishTargets).set({ statsUnavailableAt: now, statsUnavailableReason: reason }).where(eq(publishTargets.id, publishTargetId));
 }
 
 interface MetricRow {
@@ -145,7 +165,10 @@ async function captureOneMetrics(db: DB, detail: CaptureDetail, publishedAt: str
 // job_run_state.last_summary an 80+-line wall of near-identical
 // entries. sampleErrorDetails carries one example's full
 // errorDetails (see errors.ts's classifyLinkedInError), not just the
-// generic message, without repeating it per post.
+// generic message, without repeating it per post. Used both for
+// failures (keep retrying) and skipped (marked permanently
+// unmeasurable, see CaptureRunResult.skipped) — same shape, same
+// grouping logic, two different outcomes.
 export interface CaptureFailureGroup {
   platform: Platform;
   reason: string;
@@ -160,6 +183,13 @@ export interface CaptureRunResult {
   inserted: number;
   updated: number;
   failures: CaptureFailureGroup[];
+  // Posts newly marked statsUnavailableAt this run (a permanent
+  // failure — see LinkedInShareNotFoundError) — distinct from
+  // `failures`, which keep retrying daily. A post marked in an
+  // earlier run never reaches this run at all (excluded by
+  // listPendingPostStats), so this only ever reflects *this* run's
+  // new marks, not a running total.
+  skipped: CaptureFailureGroup[];
   rejected: { row: unknown; reason: string }[];
 }
 
@@ -250,7 +280,7 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
   const postsByTarget = groupByPost(pending);
 
   if (postsByTarget.size === 0) {
-    const result: CaptureRunResult = { attempted: 0, milestonesCaptured: 0, inserted: 0, updated: 0, failures: [], rejected: [] };
+    const result: CaptureRunResult = { attempted: 0, milestonesCaptured: 0, inserted: 0, updated: 0, failures: [], skipped: [], rejected: [] };
     await recordRun(db, now, result);
     return result;
   }
@@ -260,6 +290,7 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
 
   const rows: ({ publish_target_id: string; milestone: Milestone; age_days: number } & MetricRow)[] = [];
   const rawFailures: RawFailure[] = [];
+  const rawSkipped: RawFailure[] = [];
 
   for (const [publishTargetId, post] of postsByTarget) {
     const detail = detailByTarget.get(publishTargetId);
@@ -274,9 +305,14 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
         rows.push({ publish_target_id: publishTargetId, milestone, age_days: ageDays, ...metrics });
       }
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+      const reason = normalizeFailureReason(err instanceof Error ? err.message : String(err));
       const errorDetails = err && typeof err === "object" && "errorDetails" in err ? (err as { errorDetails?: unknown }).errorDetails : undefined;
-      rawFailures.push({ publishTargetId, platform: post.platform, reason, errorDetails });
+      if (err instanceof LinkedInShareNotFoundError) {
+        await markStatsUnavailable(db, publishTargetId, reason, now);
+        rawSkipped.push({ publishTargetId, platform: post.platform, reason, errorDetails });
+      } else {
+        rawFailures.push({ publishTargetId, platform: post.platform, reason, errorDetails });
+      }
     }
   }
 
@@ -290,6 +326,14 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
     console.error(
       "post-stats capture: posts failing with the same reason (continuing with the rest of the run):",
       JSON.stringify({ platform: group.platform, reason: group.reason, count: group.count, samplePublishTargetIds: group.samplePublishTargetIds, sampleErrorDetails: group.sampleErrorDetails }),
+    );
+  }
+
+  const skipped = groupFailures(rawSkipped);
+  for (const group of skipped) {
+    console.error(
+      "post-stats capture: posts marked permanently not measurable (won't be retried again):",
+      JSON.stringify({ platform: group.platform, reason: group.reason, count: group.count, samplePublishTargetIds: group.samplePublishTargetIds }),
     );
   }
 
@@ -312,6 +356,7 @@ export async function runPostStatsCapture(db: DB, opts: RunPostStatsCaptureOptio
     inserted: ingestResult?.inserted ?? 0,
     updated: ingestResult?.updated ?? 0,
     failures,
+    skipped,
     rejected: ingestResult?.rejected ?? [],
   };
   await recordRun(db, now, result);

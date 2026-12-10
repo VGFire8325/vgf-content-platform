@@ -318,6 +318,22 @@ describe("post-stats (database)", { skip: TEST_DB ? false : "set POST_STATS_TEST
     assert.deepEqual(pending, []);
   });
 
+  // Regression coverage for the 2026-12-10 incident: a LinkedIn share
+  // that's permanently gone must stop being retried entirely, not just
+  // for the milestone that actually failed.
+  test("listPendingPostStats excludes a post marked statsUnavailableAt, even for a milestone it hasn't reached yet", async () => {
+    const { db, schema, eq, postStats } = mod;
+    const now = new Date("2026-11-10T00:00:00Z");
+    const target = await publishedTarget({ platform: "linkedin", publishedAt: new Date("2026-09-01T00:00:00Z") }); // past both day_7 and day_30
+    await db
+      .update(schema.publishTargets)
+      .set({ statsUnavailableAt: new Date("2026-11-01T00:00:00Z"), statsUnavailableReason: "Unable to get activityIds from any of the given shares." })
+      .where(eq(schema.publishTargets.id, target.id));
+
+    const pending = await postStats.listPendingPostStats(db, { now });
+    assert.deepEqual(pending, [], "marked permanently unmeasurable — neither milestone should be pending");
+  });
+
   test("listPendingPostStats filters by platform", async () => {
     const { db, postStats } = mod;
     const now = new Date("2026-11-10T00:00:00Z");

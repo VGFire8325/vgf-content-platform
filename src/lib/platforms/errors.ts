@@ -82,6 +82,27 @@ export function classifyMetaError(status: number, body: unknown): Error {
 // inspect it, never swallowed.
 export type LinkedInClassifiedError = Error & { errorDetails?: unknown };
 
+// A share/ugcPost organizationalEntityShareStatistics can no longer
+// find at all — confirmed live (2026-12-10): HTTP 400, body
+// `{ message: "Unable to get activityIds from any of the given
+// shares. Either the shares/ugcPosts do not have corresponding
+// activities or the organizational entity did not post them. request
+// contained organizationalEntity: urn:li:organization:..., shareUrns:
+// [urn:li:share:...] , ugcPostUrns: []", status: 400 }`, no
+// errorDetails this time. Six posts (published Aug 31-Oct 20, before
+// this capture routine existed) hit this every night: the share was
+// deleted/unpublished on LinkedIn's side, or the org no longer owns
+// it. Unlike a 401/403 (reconnect-worthy) or a 5xx/429/network blip
+// (worth retrying), nothing about retrying this ever changes the
+// outcome — distinct from PlatformValidationError (a generic 400,
+// which might be a real request bug worth fixing and retrying once
+// fixed, as the shares[0] bug above was) so the capture routine
+// (src/lib/post-stats-capture.ts) can tell "give up on this post
+// permanently" apart from "keep retrying."
+export class LinkedInShareNotFoundError extends PlatformValidationError {}
+
+const SHARE_NOT_FOUND_PATTERN = /Unable to get activityIds from any of the given shares/;
+
 function extractErrorDetails(body: unknown): unknown {
   if (body && typeof body === "object" && "errorDetails" in body) {
     return (body as { errorDetails: unknown }).errorDetails;
@@ -92,12 +113,14 @@ function extractErrorDetails(body: unknown): unknown {
 export function classifyLinkedInError(status: number, body: unknown): LinkedInClassifiedError {
   const message = extractMessage(body) ?? `LinkedIn API error (HTTP ${status})`;
   const errorDetails = extractErrorDetails(body);
-  const err: LinkedInClassifiedError =
-    status === 401 || status === 403
-      ? new PlatformAuthError(message)
-      : status === 400 || status === 422
-        ? new PlatformValidationError(message)
-        : new Error(message); // 5xx/429/network — retryable per §5
+  let err: LinkedInClassifiedError;
+  if (status === 401 || status === 403) {
+    err = new PlatformAuthError(message);
+  } else if (status === 400 || status === 422) {
+    err = SHARE_NOT_FOUND_PATTERN.test(message) ? new LinkedInShareNotFoundError(message) : new PlatformValidationError(message);
+  } else {
+    err = new Error(message); // 5xx/429/network — retryable per §5
+  }
   if (errorDetails !== undefined) {
     err.errorDetails = errorDetails;
   }

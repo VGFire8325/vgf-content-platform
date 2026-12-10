@@ -13,6 +13,7 @@ function fakeDb(opts: {
   details?: Record<string, { platform: "pinterest" | "linkedin"; externalPostId: string | null; accessTokenVaultId: string; externalAccountId: string }>;
 }) {
   const recorded: { values: Record<string, unknown> }[] = [];
+  const updates: { values: Record<string, unknown> }[] = [];
   const db = {
     select: (_cols?: unknown) => ({
       from: (table: unknown) => {
@@ -43,9 +44,18 @@ function fakeDb(opts: {
         },
       }),
     }),
+    // markStatsUnavailable's db.update(publishTargets).set(...).where(...).
+    update: (_table: unknown) => ({
+      set: (values: Record<string, unknown>) => ({
+        where: async () => {
+          updates.push({ values });
+          return [];
+        },
+      }),
+    }),
     execute: async () => [{ decrypted_secret: "fake-access-token" }],
   };
-  return { db: db as never, recorded };
+  return { db: db as never, recorded, updates };
 }
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -232,6 +242,91 @@ test("runPostStatsCapture collapses many posts failing the same way into one gro
   assert.equal(result.failures[0]!.samplePublishTargetIds.length, 5, "the id sample is capped, not one per failing post");
   assert.deepEqual(result.failures[0]!.sampleErrorDetails, linkedInErrorBody.errorDetails);
   assert.equal(errorLogs.length, 1, "one compact log line for the whole group, not one per post");
+  assert.equal(result.skipped.length, 0, "a generic 400 (a real request bug) must keep retrying, never get marked permanent");
+});
+
+// Regression coverage for the 2026-12-10 incident: 6 old LinkedIn
+// shares that no longer exist retried forever because nothing ever
+// marked them done, and each one's unique share URN in the error
+// message kept groupFailures from merging them.
+test("runPostStatsCapture marks a post permanently unmeasurable on LinkedInShareNotFoundError, excludes it from failures, and normalizes the URN out of the reason", async (t) => {
+  const now = new Date("2026-12-10T05:43:27Z");
+  const errorLogs: unknown[] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    errorLogs.push(args);
+  });
+
+  const shareGoneBody = (shareUrn: string) => ({
+    message: `Unable to get activityIds from any of the given shares. Either the shares/ugcPosts do not have corresponding activities or the organizational entity did not post them. request contained organizationalEntity: urn:li:organization:74542310, shareUrns: [${shareUrn}] , ugcPostUrns: []`,
+    status: 400,
+  });
+
+  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+    const url = input.toString();
+    if (url.endsWith("/api/post-stats/pending")) {
+      return jsonResponse(200, [pendingRow("gone1", "linkedin", "2026-08-31T00:00:00Z", "day_30"), pendingRow("gone2", "linkedin", "2026-10-20T00:00:00Z", "day_30")]);
+    }
+    if (url.includes("/organizationalEntityShareStatistics")) {
+      // searchParams.get() already percent-decodes the value, so this is
+      // the literal "List(urn:li:share:...)" LinkedIn's own request
+      // echoes back in its error message — no further decoding needed.
+      const requested = new URL(url).searchParams.get("shares") ?? "";
+      const shareUrn = /List\(([^)]+)\)/.exec(requested)?.[1] ?? "";
+      return jsonResponse(400, shareGoneBody(shareUrn));
+    }
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const { db, updates } = fakeDb({
+    details: {
+      gone1: { platform: "linkedin", externalPostId: "urn:li:share:7500334108640706561", accessTokenVaultId: "v1", externalAccountId: "urn:li:organization:74542310" },
+      gone2: { platform: "linkedin", externalPostId: "urn:li:share:7500442385580007424", accessTokenVaultId: "v2", externalAccountId: "urn:li:organization:74542310" },
+    },
+  });
+
+  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
+
+  assert.equal(result.milestonesCaptured, 0);
+  assert.equal(result.failures.length, 0, "a permanently-gone share must not show up as a retrying failure");
+  assert.equal(result.skipped.length, 1, "both posts fail the same normalized way, so they collapse into one skipped group");
+  assert.equal(result.skipped[0]!.count, 2);
+  assert.deepEqual(result.skipped[0]!.samplePublishTargetIds.sort(), ["gone1", "gone2"]);
+  assert.ok(!result.skipped[0]!.reason.includes("urn:li:share:"), "the per-post share URN must be stripped before grouping");
+  assert.ok(!result.skipped[0]!.reason.includes("urn:li:organization:"), "the organization URN is stripped too");
+
+  assert.equal(updates.length, 2, "both posts get marked statsUnavailableAt, one DB update each");
+  for (const u of updates) {
+    assert.ok(u.values.statsUnavailableAt instanceof Date);
+    assert.ok(!(u.values.statsUnavailableReason as string).includes("urn:li:"), "the stored reason is also normalized");
+  }
+
+  assert.equal(errorLogs.length, 1, "one compact log line for the whole skipped group, not one per post");
+});
+
+test("runPostStatsCapture does not mark a post permanently unmeasurable on a 403 or 5xx — those keep retrying", async (t) => {
+  const now = new Date("2026-12-10T05:43:27Z");
+  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+    const url = input.toString();
+    if (url.endsWith("/api/post-stats/pending")) {
+      return jsonResponse(200, [pendingRow("auth-fail", "linkedin", "2026-08-31T00:00:00Z", "day_30"), pendingRow("server-fail", "linkedin", "2026-08-31T00:00:00Z", "day_30")]);
+    }
+    if (url.includes("7500000000000000001")) return jsonResponse(403, { message: "Not enough permissions" });
+    if (url.includes("7500000000000000002")) return jsonResponse(503, { message: "Service unavailable" });
+    throw new Error(`Unexpected fetch call: ${url}`);
+  });
+
+  const { db, updates } = fakeDb({
+    details: {
+      "auth-fail": { platform: "linkedin", externalPostId: "urn:li:share:7500000000000000001", accessTokenVaultId: "v1", externalAccountId: "urn:li:organization:1" },
+      "server-fail": { platform: "linkedin", externalPostId: "urn:li:share:7500000000000000002", accessTokenVaultId: "v2", externalAccountId: "urn:li:organization:1" },
+    },
+  });
+
+  const result = await runPostStatsCapture(db, { appBaseUrl: "https://app.example", statsIngestToken: "tok", now });
+
+  assert.equal(result.skipped.length, 0, "neither a 403 nor a 5xx is a permanent failure");
+  assert.equal(updates.length, 0, "neither post gets marked statsUnavailableAt");
+  assert.equal(result.failures.reduce((n, g) => n + g.count, 0), 2, "both stay in failures, to be retried tomorrow");
 });
 
 test("runPostStatsCapture dispatches to LinkedIn's share-statistics call for a linkedin post", async (t) => {

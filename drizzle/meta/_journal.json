@@ -134,6 +134,13 @@
       "when": 1796604100000,
       "tag": "0018_reporting_views_milestones",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796933373418,
+      "tag": "0019_publish_targets_stats_unavailable",
+      "breakpoints": true
     }
   ]
 }
