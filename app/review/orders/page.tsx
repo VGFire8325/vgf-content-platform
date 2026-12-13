@@ -2,10 +2,11 @@ import { desc, inArray } from "drizzle-orm";
 import { db } from "@/db/client";
 import { orderItems, orders, suppliers } from "@/db/schema";
 import { buildDraft, buildMailtoUrl, buildPortalBlock, draftSubject } from "@/lib/orders/draft";
-import { groupItemsBySupplier, isAwaitingStockConfirmation, isOverdueUnsent } from "@/lib/orders/status";
+import { groupItemsBySupplier, hasUnsentEmailWork, isAwaitingStockConfirmation, isOverdueUnsent, isPortalSupplier } from "@/lib/orders/status";
 import type { Supplier } from "@/lib/orders/suppliers";
 import {
   assignSupplierAction,
+  markPlacedAction,
   markSentAction,
   saveFreightAction,
   saveManufacturerReplyAction,
@@ -55,9 +56,45 @@ function SentControls({
   );
 }
 
+function formatDate(date: Date | null): string {
+  return date ? date.toLocaleDateString("en-US", { timeZone: "America/Denver", dateStyle: "medium" }) : "";
+}
+
+// Portal orders: Brendan places the order in the supplier's dealer portal,
+// then records the date he placed it and the supplier's order number.
+function PortalPlacedControls({ order, supplierId, items }: { order: OrderRow; supplierId: string; items: OrderItemRow[] }) {
+  const placedAt = items.every((i) => i.sentAt) ? (items[0]?.sentAt ?? null) : null;
+  if (placedAt) {
+    const supplierOrderNumber = items.find((i) => i.supplierOrderNumber)?.supplierOrderNumber;
+    return (
+      <form action={undoSentAction} className="inline-form">
+        <input type="hidden" name="orderId" value={order.id} />
+        <input type="hidden" name="supplierId" value={supplierId} />
+        <span className="sent-note">
+          Placed in the portal {formatDate(placedAt)}
+          {supplierOrderNumber ? `, supplier order ${supplierOrderNumber}` : ""}
+        </span>{" "}
+        <button type="submit">Undo</button>
+      </form>
+    );
+  }
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Denver" });
+  return (
+    <form action={markPlacedAction} className="inline-form">
+      <input type="hidden" name="orderId" value={order.id} />
+      <input type="hidden" name="supplierId" value={supplierId} />
+      <label>
+        Placed on <input type="date" name="placedOn" defaultValue={today} max={today} />
+      </label>{" "}
+      <input type="text" name="supplierOrderNumber" placeholder="Supplier order # (optional)" />{" "}
+      <button type="submit" className="approve">Mark placed in portal</button>
+    </form>
+  );
+}
+
 function SupplierDraft({ order, supplier, items }: { order: OrderRow; supplier: Supplier; items: OrderItemRow[] }) {
   const sentAt = items.every((i) => i.sentAt) ? (items[0]?.sentAt ?? null) : null;
-  const isPortal = supplier.method === "portal" || !supplier.orderEmail;
+  const isPortal = isPortalSupplier(supplier);
   const draft = buildDraft(order, items, supplier);
   const portalBlock = buildPortalBlock(order, items);
 
@@ -73,7 +110,7 @@ function SupplierDraft({ order, supplier, items }: { order: OrderRow; supplier: 
           <textarea readOnly value={portalBlock} rows={portalBlock.split("\n").length + 1} />
           <div className="draft-actions">
             <CopyButton text={portalBlock} label="Copy order details" />
-            <SentControls order={order} supplierId={supplier.id} sentAt={sentAt} />
+            <PortalPlacedControls order={order} supplierId={supplier.id} items={items} />
           </div>
         </>
       ) : (
@@ -141,7 +178,13 @@ function OrderCard({ order, items, supplierList, now }: { order: OrderRow; items
           {order.sentAt ? " The New Order email had already gone out: let the manufacturer know." : ""}
         </div>
       ) : null}
-      {isOverdueUnsent(order, now) ? <div className="flag-error">Placed more than 24 hours ago and the New Order email isn't marked sent.</div> : null}
+      {isOverdueUnsent(order, now) ? (
+        hasUnsentEmailWork(items, supplierList) ? (
+          <div className="flag-error">Placed more than 24 hours ago and the New Order email isn't marked sent.</div>
+        ) : (
+          <div className="flag-warning">Placed more than 24 hours ago and not yet marked placed in the dealer portal.</div>
+        )
+      ) : null}
       {isAwaitingStockConfirmation(order, now) ? (
         <div className="flag-warning">Sent more than 72 hours ago and stock isn't confirmed yet. The customer is waiting.</div>
       ) : null}

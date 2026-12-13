@@ -1,4 +1,4 @@
-import { and, eq, gt, isNotNull, isNull, like, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, like, lte, or, sql } from "drizzle-orm";
 import type { db as DbClient } from "@/db/client";
 import { alerts, orderItems, orders, supplierEmails, suppliers } from "@/db/schema";
 import { markAlertEmailed, openAlert, resolveAlert, type AlertSeverity } from "@/lib/alerts";
@@ -14,6 +14,7 @@ import {
 import { parseOrderPayload, sanitizeOrderPayload, type ParsedOrder, type ShopifyOrderPayload } from "./shopify-webhook";
 import {
   deriveOrderStatus,
+  hasUnsentEmailWork,
   isAwaitingStockConfirmation,
   isOverdueUnsent,
   STOCK_CONFIRMATION_ALERT_AFTER_MS,
@@ -497,7 +498,10 @@ async function refreshOrder(db: DbOrTx, orderId: string, now: Date): Promise<Ord
   const items = await loadItems(db, orderId);
   const status = deriveOrderStatus(items, order);
   const allSent = items.length > 0 && items.every((i) => i.sentAt !== null);
-  const sentAt = allSent ? (order.sentAt ?? now) : null;
+  // The order counts as sent when its last supplier draft went (or its
+  // last portal order was placed, which can be dated earlier than now).
+  const latestItemSent = allSent ? new Date(Math.max(...items.map((i) => i.sentAt!.getTime()))) : null;
+  const sentAt = allSent ? (order.sentAt ?? latestItemSent ?? now) : null;
   const supplierIds = [...new Set(items.map((i) => i.supplierId).filter((id): id is string => id !== null))];
   const [updated] = await db
     .update(orders)
@@ -532,12 +536,34 @@ export async function markSupplierSent(db: Db, orderId: string, supplierId: stri
   });
 }
 
-// Undo for a mis-click on Mark Sent.
+// Record that Brendan placed one supplier's items in its dealer portal
+// (Touchstone), on the date he placed them, with the supplier's own order
+// number if he has it. Works like markSupplierSent, so the order becomes
+// `sent` once every item is and its alerts resolve. Sends nothing.
+export async function markSupplierPlaced(
+  db: Db,
+  orderId: string,
+  supplierId: string,
+  placedAt: Date,
+  supplierOrderNumber: string | null,
+  now: Date = new Date(),
+): Promise<OrderRow> {
+  const placed = placedAt.getTime() > now.getTime() ? now : placedAt;
+  return db.transaction(async (tx) => {
+    await tx
+      .update(orderItems)
+      .set({ sentAt: placed, supplierOrderNumber: supplierOrderNumber?.trim() || null })
+      .where(and(eq(orderItems.orderId, orderId), eq(orderItems.supplierId, supplierId), isNull(orderItems.sentAt)));
+    return refreshOrder(tx, orderId, now);
+  });
+}
+
+// Undo for a mis-click on Mark Sent (or Mark placed in portal).
 export async function markSupplierUnsent(db: Db, orderId: string, supplierId: string | null, now: Date = new Date()): Promise<OrderRow> {
   return db.transaction(async (tx) => {
     await tx
       .update(orderItems)
-      .set({ sentAt: null })
+      .set({ sentAt: null, supplierOrderNumber: null })
       .where(and(eq(orderItems.orderId, orderId), supplierId === null ? isNull(orderItems.supplierId) : eq(orderItems.supplierId, supplierId)));
     return refreshOrder(tx, orderId, now);
   });
@@ -643,9 +669,17 @@ export async function runOrderCheck(
       ),
     );
 
+  // Portal-only orders never get the missing-email alert (see
+  // hasUnsentEmailWork), so load the items of the overdue-unsent ones.
+  const overdueIds = candidates.filter((o) => isOverdueUnsent(o, now)).map((o) => o.id);
+  const overdueItems = overdueIds.length > 0 ? await db.select().from(orderItems).where(inArray(orderItems.orderId, overdueIds)) : [];
+  const supplierList = overdueIds.length > 0 ? await db.select().from(suppliers) : [];
+
   const findings: CheckFinding[] = [];
   for (const order of candidates) {
     if (isOverdueUnsent(order, now)) {
+      const items = overdueItems.filter((i) => i.orderId === order.id);
+      if (!hasUnsentEmailWork(items, supplierList)) continue;
       result.unsentOverdue++;
       const message = `Order #${order.orderNumber} (${order.customerName}) was placed ${hoursSince(order.createdAtShopify, now)} hours ago and the New Order email hasn't been marked sent.`;
       findings.push({
