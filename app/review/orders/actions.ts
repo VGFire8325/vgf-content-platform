@@ -5,6 +5,7 @@ import { db } from "@/db/client";
 import {
   assignItemSupplier,
   markStockConfirmed,
+  markSupplierPlaced,
   markSupplierSent,
   markSupplierUnsent,
   setFreight,
@@ -46,6 +47,32 @@ function supplierIdOrNull(formData: FormData): string | null {
 export async function markSentAction(formData: FormData) {
   await markSupplierSent(db, requireString(formData, "orderId"), supplierIdOrNull(formData));
   revalidatePath(ORDERS_PATH);
+}
+
+// A dealer-portal order (Touchstone): Brendan places it in the portal
+// himself, then records the date he placed it and the supplier's order
+// number here. Like Mark Sent, this only records; nothing is emailed.
+// The date comes from a date input (YYYY-MM-DD). Today means now; an
+// earlier day is stored as noon Mountain time on that day.
+export async function markPlacedAction(formData: FormData) {
+  const placedOn = formData.get("placedOn");
+  const orderNumber = formData.get("supplierOrderNumber");
+  await markSupplierPlaced(
+    db,
+    requireString(formData, "orderId"),
+    requireString(formData, "supplierId"),
+    placedAtFromDateInput(typeof placedOn === "string" ? placedOn : ""),
+    typeof orderNumber === "string" ? orderNumber : null,
+  );
+  revalidatePath(ORDERS_PATH);
+}
+
+function placedAtFromDateInput(value: string, now: Date = new Date()): Date {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return now;
+  const today = now.toLocaleDateString("en-CA", { timeZone: "America/Denver" });
+  if (value >= today) return now;
+  const noon = new Date(`${value}T12:00:00-07:00`);
+  return Number.isNaN(noon.getTime()) ? now : noon;
 }
 
 export async function undoSentAction(formData: FormData) {

@@ -504,6 +504,48 @@ describe("order fulfillment (database)", { skip: TEST_DB ? false : "set ORDERS_T
     assert.deepEqual(await openAlertKeys(), []);
   });
 
+  test("Touchstone (portal): no 24-hour missing-email alert; marked placed with its date and supplier order number", async () => {
+    mail = fakeMailer("live");
+    await created(payload({ line_items: [{ sku: "80027", name: "Sideline 40", quantity: 1, vendor: "Touchstone", requires_shipping: true }] }));
+    const emails: string[] = [];
+    const send = async (e: { subject: string }) => {
+      emails.push(e.subject);
+    };
+    const r = await mod.service.runOrderCheck(mod.db, send, BASE, at(25));
+    assert.equal(r.unsentOverdue, 0);
+    assert.deepEqual(emails, []);
+    assert.deepEqual(await openAlertKeys(), [["order_attention_1322", "warning"]]);
+
+    // Placed in the portal at hour 1, recorded at hour 26: the order is sent as of hour 1.
+    const order = await mod.service.markSupplierPlaced(mod.db, (await oneOrder()).id, "touchstone", at(1), " WS62587 ", at(26));
+    assert.equal(order.status, "sent");
+    assert.equal(order.sentAt!.getTime(), at(1).getTime());
+    const [item] = await mod.db.select().from(mod.schema.orderItems);
+    assert.equal(item!.supplierOrderNumber, "WS62587");
+    assert.equal(item!.sentAt!.getTime(), at(1).getTime());
+    assert.deepEqual(await openAlertKeys(), []);
+    assert.equal(mail.sent.length, 0);
+
+    // Undo clears the date and the supplier order number.
+    await mod.service.markSupplierUnsent(mod.db, order.id, "touchstone", at(27));
+    const [undone] = await mod.db.select().from(mod.schema.orderItems);
+    assert.deepEqual([undone!.sentAt, undone!.supplierOrderNumber], [null, null]);
+  });
+
+  test("an email-supplier order still gets the 24-hour alert when a portal item is already placed", async () => {
+    await created(
+      payload({
+        line_items: [
+          { sku: "80027", name: "Sideline 40", quantity: 1, vendor: "Touchstone", requires_shipping: true },
+          { sku: "MF1", name: "Modern Flames insert", quantity: 1, vendor: "Modern Flames", requires_shipping: true },
+        ],
+      }),
+    );
+    await mod.service.markSupplierPlaced(mod.db, (await oneOrder()).id, "touchstone", at(1), null, at(2));
+    const r = await mod.service.runOrderCheck(mod.db, async () => {}, BASE, at(25));
+    assert.equal(r.unsentOverdue, 1);
+  });
+
   test("unmatched vendor and inactive Evolution Fires: alert only, never emailed", async () => {
     mail = fakeMailer("live");
     const result = await created(

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   deriveOrderStatus,
   groupItemsBySupplier,
+  hasUnsentEmailWork,
   isAwaitingStockConfirmation,
   isOverdueUnsent,
   STOCK_CONFIRMATION_ALERT_AFTER_MS,
@@ -74,5 +75,24 @@ test("items group by supplier in first-seen order, unmatched as their own group"
   assert.deepEqual(
     groups.map((g) => [g.supplierId, g.items.map((i) => i.id)]),
     [["b", [1, 3]], [null, [2]], ["a", [4]]],
+  );
+});
+
+test("missing-email alert applies only while email or unmatched work is unsent", () => {
+  const suppliers = [
+    { id: "touchstone", method: "portal", orderEmail: null },
+    { id: "modern_flames", method: "email", orderEmail: "orders@modernflames.com" },
+  ];
+  const T = new Date("2026-12-12T19:00:00Z");
+  assert.equal(hasUnsentEmailWork([{ supplierId: "touchstone", sentAt: null }], suppliers), false);
+  assert.equal(hasUnsentEmailWork([{ supplierId: "modern_flames", sentAt: null }], suppliers), true);
+  assert.equal(hasUnsentEmailWork([{ supplierId: null, sentAt: null }], suppliers), true);
+  assert.equal(
+    hasUnsentEmailWork([{ supplierId: "touchstone", sentAt: null }, { supplierId: "modern_flames", sentAt: T }], suppliers),
+    false,
+  );
+  assert.equal(
+    hasUnsentEmailWork([{ supplierId: "touchstone", sentAt: T }, { supplierId: "modern_flames", sentAt: null }], suppliers),
+    true,
   );
 });

@@ -496,6 +496,9 @@ export const orderItems = pgTable("order_items", {
   // Per-supplier "sent" — an order spanning two suppliers is two emails,
   // and the order only counts as sent once every item's draft has gone.
   sentAt: timestamp("sent_at", { withTimezone: true }),
+  // The supplier's own order number, for orders Brendan places in a
+  // dealer portal (Touchstone's "WS..." number). Null for email orders.
+  supplierOrderNumber: text("supplier_order_number"),
 });
 
 // One row per (order, supplier) automatic email. Inserting the row is the
