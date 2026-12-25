@@ -386,7 +386,9 @@ DATABASE_URL=... npm run images:sync                # add the new images
 ```
 
 It pulls every image of every active, in-stock fireplace product (all
-media, not only the featured image), collection images, blog article
+media, not only the featured image; furniture, TV lift cabinets and
+other non-fireplace products are left out, see `EXCLUDED_PRODUCT_TYPES`
+in `src/lib/image-sync.ts`), collection images, blog article
 images and Shopify Files that look like site photography (logos,
 banners, screenshots, dimension drawings and AI-generated images are
 skipped). It dedupes by Shopify image id and by URL, inserts only new
