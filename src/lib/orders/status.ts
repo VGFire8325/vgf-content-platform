@@ -14,10 +14,6 @@ export type OrderStatus =
 // Urgent: the order was placed this long ago and the New Order email
 // still isn't marked sent. The clock starts at Shopify's creation time.
 export const UNSENT_ALERT_AFTER_MS = 24 * 60 * 60 * 1000;
-// Normal: the New Order email went out this long ago and the
-// manufacturer still hasn't confirmed stock (customer waiting, card not
-// charged).
-export const STOCK_CONFIRMATION_ALERT_AFTER_MS = 72 * 60 * 60 * 1000;
 
 export interface StatusItem {
   supplierId: string | null;
@@ -52,10 +48,6 @@ export function unsentAlertKey(orderNumber: string): string {
   return `order_unsent_${orderNumber}`;
 }
 
-export function stockConfirmationAlertKey(orderNumber: string): string {
-  return `order_unconfirmed_${orderNumber}`;
-}
-
 export function isOverdueUnsent(order: { createdAtShopify: Date; sentAt: Date | null; cancelledAt: Date | null }, now: Date): boolean {
   return order.cancelledAt === null && order.sentAt === null && now.getTime() - order.createdAtShopify.getTime() > UNSENT_ALERT_AFTER_MS;
 }
@@ -82,18 +74,6 @@ export function hasUnsentEmailWork(
     const supplier = supplierList.find((s) => s.id === item.supplierId);
     return !supplier || !isPortalSupplier(supplier);
   });
-}
-
-export function isAwaitingStockConfirmation(
-  order: { sentAt: Date | null; stockConfirmedAt: Date | null; cancelledAt: Date | null },
-  now: Date,
-): boolean {
-  return (
-    order.cancelledAt === null &&
-    order.stockConfirmedAt === null &&
-    order.sentAt !== null &&
-    now.getTime() - order.sentAt.getTime() > STOCK_CONFIRMATION_ALERT_AFTER_MS
-  );
 }
 
 // Groups items by supplier, one draft per group, in first-seen order.

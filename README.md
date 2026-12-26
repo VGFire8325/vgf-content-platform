@@ -151,16 +151,14 @@ How it fits together:
   "Needs my approval" flag, tracking number, and "assign supplier" for
   unmatched vendors.
 - `GET /api/cron/order-check` (hourly, **not scheduled yet**, see below)
-  checks two things, each with its own alert in the shared `alerts` table
+  checks one thing, with its own alert in the shared `alerts` table
   (`src/lib/alerts.ts`) and one email per alert:
   - **urgent** `order_unsent_<n>`: placed more than 24 hours ago (clock
     starts at Shopify's creation time) and the New Order email isn't
     marked sent. Email subject starts `[URGENT]`. Resolves when sent or
     cancelled.
-  - **normal** `order_unconfirmed_<n>`: marked sent more than 72 hours
-    ago and stock not confirmed. Resolves when confirmed or cancelled.
 
-  Both thresholds are named constants in `src/lib/orders/status.ts`.
+  The threshold is a named constant in `src/lib/orders/status.ts`.
 - Suppliers are seeded by migration `0007_order_fulfillment.sql`; edit
   greeting, wording, notes and vendor names in the `suppliers` table.
 
@@ -317,10 +315,10 @@ dispatch.
 
 `npm test` runs the unit tests (signature checks, per-route topic
 handling, retry handling, supplier mapping, exact draft format, status
-flow, 24h/72h rules, supplier email grouping, content, test-mode
+flow, 24h rule, supplier email grouping, content, test-mode
 redirect and recipient guards). The database tests (idempotency against
 the real unique constraint, create/paid in either order, cancellation
-resolving alerts, multi-supplier splitting, both alerts opening,
+resolving alerts, multi-supplier splitting, the 24-hour alert opening,
 emailing once, and resolving; and for supplier emails: exactly one send
 across webhook retries and concurrent deliveries, failed and uncertain
 sends, test mode, portal / unmatched / inactive / first-order paths)

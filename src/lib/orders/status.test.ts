@@ -4,10 +4,7 @@ import {
   deriveOrderStatus,
   groupItemsBySupplier,
   hasUnsentEmailWork,
-  isAwaitingStockConfirmation,
   isOverdueUnsent,
-  STOCK_CONFIRMATION_ALERT_AFTER_MS,
-  stockConfirmationAlertKey,
   UNSENT_ALERT_AFTER_MS,
   unsentAlertKey,
 } from "./status";
@@ -17,9 +14,8 @@ const HOUR = 3_600_000;
 const base = { cancelledAt: null, stockConfirmedAt: null, charged: false, trackingNumber: null };
 const sent = [{ supplierId: "a", sentAt: T }];
 
-test("thresholds are 24 and 72 hours", () => {
+test("unsent-alert threshold is 24 hours", () => {
   assert.equal(UNSENT_ALERT_AFTER_MS, 24 * HOUR);
-  assert.equal(STOCK_CONFIRMATION_ALERT_AFTER_MS, 72 * HOUR);
 });
 
 test("status: needs_attention for empty/unmatched, draft_ready until every draft is sent", () => {
@@ -51,18 +47,8 @@ test("unsent alert: clock starts at Shopify creation, stops when sent or cancell
   assert.equal(isOverdueUnsent({ ...order, cancelledAt: T }, new Date(T.getTime() + HOUR)), false);
 });
 
-test("stock-confirmation alert: 72h after sending, stops when confirmed or cancelled", () => {
-  const order = { sentAt: T, stockConfirmedAt: null, cancelledAt: null };
-  assert.equal(isAwaitingStockConfirmation(order, new Date(T.getTime() + 72 * HOUR)), false);
-  assert.equal(isAwaitingStockConfirmation(order, new Date(T.getTime() + 73 * HOUR)), true);
-  assert.equal(isAwaitingStockConfirmation({ ...order, stockConfirmedAt: T }, new Date(T.getTime() + 73 * HOUR)), false);
-  assert.equal(isAwaitingStockConfirmation({ ...order, cancelledAt: T }, new Date(T.getTime() + 73 * HOUR)), false);
-  assert.equal(isAwaitingStockConfirmation({ ...order, sentAt: null }, new Date(T.getTime() + 999 * HOUR)), false);
-});
-
-test("alert key formats", () => {
+test("alert key format", () => {
   assert.equal(unsentAlertKey("1322"), "order_unsent_1322");
-  assert.equal(stockConfirmationAlertKey("1322"), "order_unconfirmed_1322");
 });
 
 test("items group by supplier in first-seen order, unmatched as their own group", () => {

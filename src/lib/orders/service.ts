@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNotNull, isNull, like, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, like, lte, or, sql } from "drizzle-orm";
 import type { db as DbClient } from "@/db/client";
 import { alerts, orderItems, orders, supplierEmails, suppliers } from "@/db/schema";
 import { markAlertEmailed, openAlert, resolveAlert, type AlertSeverity } from "@/lib/alerts";
@@ -15,10 +15,7 @@ import { parseOrderPayload, sanitizeOrderPayload, type ParsedOrder, type Shopify
 import {
   deriveOrderStatus,
   hasUnsentEmailWork,
-  isAwaitingStockConfirmation,
   isOverdueUnsent,
-  STOCK_CONFIRMATION_ALERT_AFTER_MS,
-  stockConfirmationAlertKey,
   UNSENT_ALERT_AFTER_MS,
   unsentAlertKey,
 } from "./status";
@@ -513,7 +510,6 @@ async function refreshOrder(db: DbOrTx, orderId: string, now: Date): Promise<Ord
     await resolveAlert(db, orderAttentionAlertKey(order.orderNumber), now);
     await resolveAlert(db, supplierEmailFailedAlertKey(order.orderNumber), now);
   }
-  if (order.stockConfirmedAt || order.cancelledAt) await resolveAlert(db, stockConfirmationAlertKey(order.orderNumber), now);
   return updated!;
 }
 
@@ -604,7 +600,6 @@ export interface OrderCheckResult {
   supplierEmailsSent: number;
   supplierEmailFailures: number;
   unsentOverdue: number;
-  awaitingStockConfirmation: number;
   alertsOpened: number;
   emailsSent: number;
   emailErrors: string[];
@@ -623,10 +618,9 @@ function hoursSince(date: Date, now: Date): number {
   return Math.floor((now.getTime() - date.getTime()) / 3_600_000);
 }
 
-// The hourly check (see /api/cron/order-check). Two conditions:
+// The hourly check (see /api/cron/order-check). One condition:
 //   - urgent: placed > UNSENT_ALERT_AFTER_MS ago, New Order email not sent
-//   - normal: sent > STOCK_CONFIRMATION_ALERT_AFTER_MS ago, stock not confirmed
-// Each opens (or refreshes) one alert per order and emails Brendan once
+// It opens (or refreshes) one alert per order and emails Brendan once
 // per alert; a failed email leaves emailed_at null so the next run retries.
 // Then any open order alert whose condition no longer holds is resolved
 // (covers changes made outside the normal buttons).
@@ -646,7 +640,6 @@ export async function runOrderCheck(
     supplierEmailsSent: 0,
     supplierEmailFailures: 0,
     unsentOverdue: 0,
-    awaitingStockConfirmation: 0,
     alertsOpened: 0,
     emailsSent: 0,
     emailErrors: [],
@@ -654,7 +647,6 @@ export async function runOrderCheck(
   };
   if (mailer) await retrySupplierEmails(db, send, baseUrl, now, mailer, result);
   const unsentCutoff = new Date(now.getTime() - UNSENT_ALERT_AFTER_MS);
-  const confirmCutoff = new Date(now.getTime() - STOCK_CONFIRMATION_ALERT_AFTER_MS);
 
   const candidates = await db
     .select()
@@ -662,10 +654,8 @@ export async function runOrderCheck(
     .where(
       and(
         isNull(orders.cancelledAt),
-        or(
-          and(isNull(orders.sentAt), lte(orders.createdAtShopify, unsentCutoff)),
-          and(isNotNull(orders.sentAt), isNull(orders.stockConfirmedAt), lte(orders.sentAt, confirmCutoff)),
-        ),
+        isNull(orders.sentAt),
+        lte(orders.createdAtShopify, unsentCutoff),
       ),
     );
 
@@ -689,16 +679,6 @@ export async function runOrderCheck(
         message,
         subject: `[URGENT] Order #${order.orderNumber} not sent to the manufacturer after 24 hours`,
       });
-    } else if (isAwaitingStockConfirmation(order, now)) {
-      result.awaitingStockConfirmation++;
-      const message = `Order #${order.orderNumber} (${order.customerName}) was sent to the manufacturer ${hoursSince(order.sentAt!, now)} hours ago and stock hasn't been confirmed. The customer is waiting and the card isn't charged.`;
-      findings.push({
-        order,
-        key: stockConfirmationAlertKey(order.orderNumber),
-        severity: "normal",
-        message,
-        subject: `Order #${order.orderNumber}: no stock confirmation 72 hours after sending`,
-      });
     }
   }
 
@@ -715,6 +695,8 @@ export async function runOrderCheck(
     }
   }
 
+  // order_unconfirmed_* came from the 72-hour stock-confirmation reminder,
+  // turned off Dec 26: nothing opens those now, so any left open resolves.
   const openOrderAlerts = await db
     .select()
     .from(alerts)
