@@ -2,7 +2,7 @@ import { desc, inArray } from "drizzle-orm";
 import { db } from "@/db/client";
 import { orderItems, orders, suppliers } from "@/db/schema";
 import { buildDraft, buildMailtoUrl, buildPortalBlock, draftSubject } from "@/lib/orders/draft";
-import { groupItemsBySupplier, hasUnsentEmailWork, isAwaitingStockConfirmation, isOverdueUnsent, isPortalSupplier } from "@/lib/orders/status";
+import { groupItemsBySupplier, hasUnsentEmailWork, isOverdueUnsent, isPortalSupplier } from "@/lib/orders/status";
 import type { Supplier } from "@/lib/orders/suppliers";
 import {
   assignSupplierAction,
@@ -184,9 +184,6 @@ function OrderCard({ order, items, supplierList, now }: { order: OrderRow; items
         ) : (
           <div className="flag-warning">Placed more than 24 hours ago and not yet marked placed in the dealer portal.</div>
         )
-      ) : null}
-      {isAwaitingStockConfirmation(order, now) ? (
-        <div className="flag-warning">Sent more than 72 hours ago and stock isn't confirmed yet. The customer is waiting.</div>
       ) : null}
 
       <form action={saveFreightAction} className="inline-form">

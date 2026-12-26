@@ -2,9 +2,8 @@
 // idempotency against the real unique constraint, create/paid/cancelled
 // in any arrival order, supplier routing, automatic supplier emails (sent
 // exactly once across retries and concurrent deliveries, test mode, and
-// the portal / unmatched / inactive / first-order paths), and both order
-// alerts (24h unsent, 72h stock confirmation) opening, emailing once, and
-// resolving. No real email is sent: the supplier mailer is a fake that
+// the portal / unmatched / inactive / first-order paths), and the
+// 24h-unsent order alert opening, emailing once, and resolving. No real email is sent: the supplier mailer is a fake that
 // records what the real one would have sent where.
 //
 // Needs a throwaway Postgres; skipped unless ORDERS_TEST_DATABASE_URL is
@@ -309,41 +308,22 @@ describe("order fulfillment (database)", { skip: TEST_DB ? false : "set ORDERS_T
     assert.equal(emails.length, 1);
   });
 
-  test("72-hour check: normal alert when sent but stock not confirmed, resolved when confirmed", async () => {
+  test("no stock-confirmation reminder, however long after sending; one left open from before resolves", async () => {
     await created(undefined, at(0));
     const orderId = (await oneOrder()).id;
     await mod.service.markSupplierSent(mod.db, orderId, "modern_flames", at(2));
+    await mod.alerts.openAlert(mod.db, { key: "order_unconfirmed_1322", severity: "normal", message: "old reminder" }, at(75));
     const emails: string[] = [];
-    const send = async (e: { subject: string }) => {
-      emails.push(e.subject);
-    };
-    const check = (h: number) => mod.service.runOrderCheck(mod.db, send, BASE, at(h));
+    const check = (h: number) => mod.service.runOrderCheck(mod.db, async (e) => void emails.push(e.subject), BASE, at(h));
 
-    // Sent at +2h: nothing until 72h after sending.
-    assert.equal((await check(74)).awaitingStockConfirmation, 0);
-    const r = await check(75);
-    assert.equal(r.awaitingStockConfirmation, 1);
-    assert.equal(r.unsentOverdue, 0);
-    assert.deepEqual(emails, ["Order #1322: no stock confirmation 72 hours after sending"]);
-    let open = await mod.alerts.listOpenAlerts(mod.db);
-    assert.deepEqual(open.map((a) => [a.key, a.severity]), [["order_unconfirmed_1322", "normal"]]);
-
-    await check(76);
-    assert.equal(emails.length, 1); // emailed once per alert
-
-    await mod.service.markStockConfirmed(mod.db, orderId, true, at(77));
-    open = await mod.alerts.listOpenAlerts(mod.db);
-    assert.equal(open.length, 0);
-    assert.equal((await check(78)).awaitingStockConfirmation, 0);
-  });
-
-  test("cancelling resolves the 72-hour alert too", async () => {
-    await created(undefined, at(0));
-    await mod.service.markSupplierSent(mod.db, (await oneOrder()).id, "modern_flames", at(1));
-    await mod.service.runOrderCheck(mod.db, async () => {}, BASE, at(80));
-    assert.equal((await mod.alerts.listOpenAlerts(mod.db)).length, 1);
-    await cancelled(payload({ cancelled_at: at(81).toISOString() }), at(81));
+    const r = await check(76);
+    assert.equal(r.resolved, 1);
+    assert.equal(r.alertsOpened, 0);
     assert.equal((await mod.alerts.listOpenAlerts(mod.db)).length, 0);
+
+    assert.equal((await check(500)).alertsOpened, 0);
+    assert.equal(emails.length, 0);
+    assert.equal((await oneOrder()).status, "sent");
   });
 
   test("cancelled before sending: status cancelled, urgent alert resolved, short note to Brendan", async () => {
