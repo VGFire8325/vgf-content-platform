@@ -7,6 +7,8 @@
 // already has a recent LinkedIn post. content_items itself (createdAt +
 // status, one row per generated post) is already the history this gate
 // needs — no new storage was required for that part.
+// (Since 2026-12-28 the sync itself no longer redoes an article that
+// already has posts; this gate still covers resyncs and campaigns.)
 
 export const DEFAULT_LINKEDIN_REPOST_GAP_DAYS = 60;
 

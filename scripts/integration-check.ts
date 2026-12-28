@@ -59,7 +59,7 @@ async function main() {
   assert.equal(dupResult.status, "unchanged");
   assert.equal(dupResult.extractionQueued, false);
 
-  console.log("--- 3. article sync: real content change (updated) ---");
+  console.log("--- 3. article sync: real content change, no posts yet (updated) ---");
   const updatedPayload = { ...basePayload, body_html: "<p>Version TWO — actually different content.</p>" };
   const updateResult = await syncArticleFromShopify(db, updatedPayload);
   console.log(updateResult);

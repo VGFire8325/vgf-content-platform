@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decideSyncAction, isArticleLive, shopifyArticleSchema } from "./shopify-articles";
+import type { db as DbClient } from "@/db/client";
+import { articles, contentItems, jobs } from "@/db/schema";
+import { decideSyncAction, isArticleLive, shopifyArticleSchema, shouldQueueExtraction, syncArticleFromShopify } from "./shopify-articles";
 
 test("shopifyArticleSchema parses a real-shaped payload", () => {
   const payload = {
@@ -62,4 +64,113 @@ test("decideSyncAction: already-live article, no content change -> unchanged (no
 
 test("decideSyncAction: already-live article, real content edit -> updated", () => {
   assert.equal(decideSyncAction({ existing: true, wasLive: true, isLive: true, hashChanged: true }), "updated");
+});
+
+test("shouldQueueExtraction: a brand new article always gets its posts", () => {
+  assert.equal(shouldQueueExtraction("created", false), true);
+});
+
+test("shouldQueueExtraction: an article that already has posts is never redone by a sync", () => {
+  assert.equal(shouldQueueExtraction("updated", true), false);
+  assert.equal(shouldQueueExtraction("published", true), false);
+});
+
+test("shouldQueueExtraction: an article still without posts is picked up when edited or published", () => {
+  assert.equal(shouldQueueExtraction("updated", false), true);
+  assert.equal(shouldQueueExtraction("published", false), true);
+});
+
+test("shouldQueueExtraction: unchanged and unpublished articles never queue", () => {
+  for (const hasPosts of [true, false]) {
+    assert.equal(shouldQueueExtraction("unchanged", hasPosts), false);
+    assert.equal(shouldQueueExtraction("skipped_unpublished", hasPosts), false);
+  }
+});
+
+// Minimal stand-in for the drizzle client: one article at most, and a
+// record of what syncArticleFromShopify writes.
+function fakeDb(stored: Record<string, unknown> | null, postCount: number) {
+  const queued: unknown[] = [];
+  const articleUpdates: Record<string, unknown>[] = [];
+  const articleInserts: Record<string, unknown>[] = [];
+  const rowsFor = (table: unknown) => {
+    if (table === articles) return stored ? [stored] : [];
+    if (table === contentItems) return Array.from({ length: postCount }, (_, i) => ({ id: `post-${i}` }));
+    throw new Error("Unexpected table read");
+  };
+  const db = {
+    select: () => ({
+      from: (table: unknown) => ({ where: () => ({ limit: async (n: number) => rowsFor(table).slice(0, n) }) }),
+    }),
+    insert: (table: unknown) => ({
+      values: (values: Record<string, unknown>) => ({
+        returning: async () => {
+          if (table === jobs) queued.push(values);
+          else if (table === articles) articleInserts.push(values);
+          else throw new Error("Unexpected table insert");
+          return [{ id: "new-id", ...values }];
+        },
+      }),
+    }),
+    update: (table: unknown) => ({
+      set: (values: Record<string, unknown>) => ({
+        where: async () => {
+          assert.equal(table, articles);
+          articleUpdates.push(values);
+        },
+      }),
+    }),
+  } as unknown as typeof DbClient;
+  return { db, queued, articleUpdates, articleInserts };
+}
+
+const LIVE_PAYLOAD = {
+  id: 1,
+  blog_id: 2,
+  title: "New title",
+  handle: "guide",
+  body_html: "<p>Edited body.</p>",
+  tags: "guide",
+  published_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-12-27T14:00:00Z",
+};
+const STORED = {
+  id: "article-1",
+  contentHash: "hash-of-the-old-body",
+  shopifyPublishedAt: new Date("2026-01-01T00:00:00Z"),
+  status: "processed",
+};
+
+test("syncArticleFromShopify: editing an article that has posts refreshes the copy and queues nothing", async () => {
+  const { db, queued, articleUpdates } = fakeDb(STORED, 2);
+  const result = await syncArticleFromShopify(db, LIVE_PAYLOAD);
+  assert.deepEqual(result, { status: "updated", articleId: "article-1", extractionQueued: false });
+  assert.equal(queued.length, 0);
+  assert.equal(articleUpdates[0]?.title, "New title");
+  assert.equal(articleUpdates[0]?.bodyHtml, "<p>Edited body.</p>");
+  assert.equal("status" in articleUpdates[0]!, false);
+});
+
+test("syncArticleFromShopify: republishing an article that has posts queues nothing", async () => {
+  const { db, queued } = fakeDb({ ...STORED, shopifyPublishedAt: null }, 1);
+  const result = await syncArticleFromShopify(db, LIVE_PAYLOAD);
+  assert.deepEqual(result, { status: "published", articleId: "article-1", extractionQueued: false });
+  assert.equal(queued.length, 0);
+});
+
+test("syncArticleFromShopify: editing an article that never got posts queues one extraction", async () => {
+  const { db, queued, articleUpdates } = fakeDb({ ...STORED, status: "new" }, 0);
+  const result = await syncArticleFromShopify(db, LIVE_PAYLOAD);
+  assert.equal(result.extractionQueued, true);
+  assert.equal(queued.length, 1);
+  assert.equal(articleUpdates[0]?.status, "new");
+});
+
+test("syncArticleFromShopify: a brand new live article is stored and queues one extraction", async () => {
+  const { db, queued, articleInserts } = fakeDb(null, 0);
+  const result = await syncArticleFromShopify(db, LIVE_PAYLOAD);
+  assert.deepEqual(result, { status: "created", articleId: "new-id", extractionQueued: true });
+  assert.equal(articleInserts.length, 1);
+  assert.equal(queued.length, 1);
+  assert.equal((queued[0] as { jobType: string }).jobType, "extract_article");
 });
