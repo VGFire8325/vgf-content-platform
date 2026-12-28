@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   collectCandidates,
   inlineImageUrls,
+  isFireplaceProduct,
   isLikelySitePhotoFile,
   normalizeImageUrl,
   numericShopifyId,
@@ -37,6 +38,16 @@ test("isLikelySitePhotoFile rejects logos, banners, drawings, AI images and smal
   assert.equal(isLikelySitePhotoFile(`${CDN}/ChatGPT_Image_Sep_16_2026.png`, 2048), false);
   assert.equal(isLikelySitePhotoFile(`${CDN}/ULT60_LSF_Livingroom_300dpi.jpg`, 500), false);
   assert.equal(isLikelySitePhotoFile(`${CDN}/ULT60_LSF_Livingroom_300dpi.jpg`, 3840), true);
+});
+
+test("isFireplaceProduct leaves out furniture and TV lifts", () => {
+  assert.equal(isFireplaceProduct({ vendor: "Touchstone", productType: "TV Lift Cabinet" }), false);
+  assert.equal(isFireplaceProduct({ vendor: "Touchstone", productType: "TV Lift Mechanism" }), false);
+  assert.equal(isFireplaceProduct({ vendor: "Touchstone", productType: "TV Lift Accessories" }), false);
+  assert.equal(isFireplaceProduct({ vendor: "Touchstone", productType: "Teak Furniture" }), false);
+  assert.equal(isFireplaceProduct({ vendor: "Touchstone", productType: "Teak TV Cabinet" }), false);
+  assert.equal(isFireplaceProduct({ vendor: "Touchstone", productType: "Built-In Electric Fireplace" }), true);
+  assert.equal(isFireplaceProduct({ vendor: "Touchstone", productType: "Fireplace + Mantel Bundle" }), true);
 });
 
 test("inlineImageUrls keeps only Shopify CDN images", () => {

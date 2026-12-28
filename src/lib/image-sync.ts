@@ -3,10 +3,22 @@
 // Shopify image id and by URL, and decides which ones are new. No db or
 // network access here so the dedupe and filtering rules are unit-testable.
 
-// Not fireplace products: protection plans, shipping insurance, and the
-// hidden placeholder products the theme uses for product options.
+// Not fireplace products: protection plans, shipping insurance, the
+// hidden placeholder products the theme uses for product options, and
+// furniture and TV lifts (Touchstone's TV lift cabinets, lift mechanisms
+// and their accessories, and teak outdoor furniture).
+// Brendan doesn't create content about furniture, so its photos stay out
+// of the library.
 export const EXCLUDED_VENDORS = new Set(["Extend", "Route"]);
-export const EXCLUDED_PRODUCT_TYPES = new Set(["OPTIONS_HIDDEN_PRODUCT", "Extend Service Contract"]);
+export const EXCLUDED_PRODUCT_TYPES = new Set([
+  "OPTIONS_HIDDEN_PRODUCT",
+  "Extend Service Contract",
+  "TV Lift Cabinet",
+  "TV Lift Mechanism",
+  "TV Lift Accessories",
+  "Teak Furniture",
+  "Teak TV Cabinet",
+]);
 
 // Shopify Files that aren't site photography (logos, promo banners, UI
 // assets, screenshots, dimension drawings) or are AI-generated. AI images
