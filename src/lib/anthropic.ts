@@ -33,12 +33,21 @@ function truncateForLog(value: unknown): string {
 // Never includes the API key, request headers, or anything from
 // `options.system`/`options.userContent` beyond what's already in the
 // model's own (truncated) tool input — nothing here is a secret.
-function logValidationFailure(toolName: string, rawInput: unknown, error: z.ZodError, attempt: number): void {
+// stopReason tells a cut-off answer ("max_tokens", which leaves an empty
+// or partial input) apart from one the model simply got wrong.
+function logValidationFailure(
+  toolName: string,
+  rawInput: unknown,
+  error: z.ZodError,
+  attempt: number,
+  stopReason: string | null,
+): void {
   console.error(
     JSON.stringify({
       event: "structured_tool_validation_failed",
       tool: toolName,
       attempt,
+      stopReason,
       issues: error.issues,
       rawInput: truncateForLog(rawInput),
     }),
@@ -116,7 +125,7 @@ async function attemptStructuredTool<T>(
     return result.data;
   }
 
-  logValidationFailure(options.tool.name, toolUse.input, result.error, attempt);
+  logValidationFailure(options.tool.name, toolUse.input, result.error, attempt, response.stop_reason ?? null);
 
   const MAX_CORRECTIVE_RETRIES = 1;
   if (attempt >= MAX_CORRECTIVE_RETRIES) {
@@ -125,13 +134,21 @@ async function attemptStructuredTool<T>(
     );
   }
 
+  // The API requires every tool_use block in an assistant turn to be
+  // answered by a tool_result in the very next user turn. Until
+  // 2026-12-28 this went back as plain text, so the API refused every
+  // corrective retry with a 400 and the post was never written (8 of 83
+  // LinkedIn posts, Dec 5-27).
+  const correction = `Your ${options.tool.name} call failed validation: ${summarizeZodError(result.error)}. Call ${options.tool.name} again, correcting this. Follow the schema's types exactly — for example, a field declared as an array must be an actual JSON array, never a string, never markdown, never a single object outside an array.`;
+  const toolResults: Anthropic.ToolResultBlockParam[] = response.content.flatMap((block) =>
+    block.type === "tool_use"
+      ? [{ type: "tool_result" as const, tool_use_id: block.id, is_error: true, content: correction }]
+      : [],
+  );
   const correctiveMessages: Anthropic.MessageParam[] = [
     ...messages,
     { role: "assistant", content: response.content },
-    {
-      role: "user",
-      content: `Your ${options.tool.name} call failed validation: ${summarizeZodError(result.error)}. Call ${options.tool.name} again, correcting this. Follow the schema's types exactly — for example, a field declared as an array must be an actual JSON array, never a string, never markdown, never a single object outside an array.`,
-    },
+    { role: "user", content: toolResults },
   ];
   return attemptStructuredTool(client, options, correctiveMessages, attempt + 1);
 }

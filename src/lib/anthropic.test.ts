@@ -100,7 +100,7 @@ interface FakeCreateCall {
 }
 
 function toolUseResponse(input: unknown) {
-  return { content: [{ type: "tool_use", id: "t1", name: FAKE_TOOL.name, input }] };
+  return { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: FAKE_TOOL.name, input }] };
 }
 
 function textOnlyResponse(text: string) {
@@ -160,7 +160,25 @@ test("callStructuredTool makes one corrective retry on a schema-validation failu
   assert.equal(secondCallMessages[0]!.role, "user");
   assert.equal(secondCallMessages[1]!.role, "assistant");
   assert.equal(secondCallMessages[2]!.role, "user");
-  assert.match(secondCallMessages[2]!.content as string, /failed validation/);
+  const correction = secondCallMessages[2]!.content as Anthropic.ToolResultBlockParam[];
+  assert.equal(correction.length, 1);
+  assert.equal(correction[0]!.type, "tool_result");
+  assert.equal(correction[0]!.tool_use_id, "t1", "must answer the model's own tool call, or the API rejects the retry");
+  assert.equal(correction[0]!.is_error, true);
+  assert.match(correction[0]!.content as string, /failed validation/);
+});
+
+test("the corrective retry answers every tool call in the refused turn", async () => {
+  const twoCalls = {
+    content: [
+      { type: "tool_use", id: "t1", name: FAKE_TOOL.name, input: {} },
+      { type: "tool_use", id: "t2", name: FAKE_TOOL.name, input: {} },
+    ],
+  };
+  const { client, calls } = fakeClient([twoCalls, toolUseResponse({ posts: ["a"] })]);
+  await callStructuredTool(client, { system: "sys", userContent: "user", tool: FAKE_TOOL, schema: FAKE_SCHEMA });
+  const correction = calls[1]!.messages[2]!.content as Anthropic.ToolResultBlockParam[];
+  assert.deepEqual(correction.map((r) => r.tool_use_id), ["t1", "t2"]);
 });
 
 test("callStructuredTool throws SchemaValidationError after the corrective retry also fails, never making a 3rd call", async () => {
@@ -195,6 +213,7 @@ test("callStructuredTool logs the raw (truncated) model input on a validation fa
   assert.equal(parsed.event, "structured_tool_validation_failed");
   assert.equal(parsed.tool, "record_posts_test");
   assert.equal(parsed.attempt, 0);
+  assert.equal(parsed.stopReason, "tool_use");
   assert.equal(parsed.rawInput, JSON.stringify({ posts: "bad" }));
   assert.ok(!logs[0]!.includes("super-secret system prompt"));
 });

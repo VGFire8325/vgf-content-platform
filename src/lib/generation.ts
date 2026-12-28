@@ -337,7 +337,10 @@ export async function generatePlatformContent(
     tool: toolForPlatform(platform),
     schema: postsArraySchema(platform),
     normalizeInput: normalizeGeneratedPostsInput,
-    maxTokens: 2048,
+    // Room for the model to think and still write the whole post: at 2048
+    // an answer could be cut off before the tool input was filled in,
+    // coming back as {}. Only tokens actually written are billed.
+    maxTokens: 8000,
   });
   return capPostsToPlatformLimit(platform, result.posts);
 }
