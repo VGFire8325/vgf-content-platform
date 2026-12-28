@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { db as DbClient } from "@/db/client";
-import { articles, syncCursors } from "@/db/schema";
+import { articles, contentItems, syncCursors } from "@/db/schema";
 import { hashArticleContent } from "@/lib/hash";
 import { enqueueJob } from "@/lib/jobs";
 
@@ -143,12 +143,38 @@ export function decideSyncAction(params: { existing: boolean; wasLive: boolean; 
   return params.hashChanged ? "updated" : "unchanged";
 }
 
-// Diffs one Shopify article against the stored copy and enqueues
-// extraction when the content changed OR the article just went live for
-// the first time (see decideSyncAction) — a re-poll of an untouched,
-// already-live article, or a typo-fix save, is a no-op here rather than a
-// fresh extract_article job. Shared by the daily poll cron; used to be
-// shared with a webhook receiver too, before confirming Shopify has no
+// Whether a sync should spend Anthropic credit on this article. Each
+// article gets its posts written once: after that, an edit or an
+// unpublish/republish only refreshes the stored copy. Before 2026-12-28
+// every body edit queued a full redo, so one bulk edit of the blog
+// re-paid for every article it touched (139 of 161 extractions between
+// Dec 5 and Dec 28 were repeats) and stacked duplicate pins in Review.
+// An article that never got any posts (say its first run failed because
+// the credit had run out) is still picked up by its next edit. To redo
+// one on purpose, use POST /api/articles/[id]/resync, which doesn't go
+// through here.
+export function shouldQueueExtraction(action: SyncAction, hasPosts: boolean): boolean {
+  if (action === "created") return true;
+  if (action === "published" || action === "updated") return !hasPosts;
+  return false;
+}
+
+// Any content_items row counts, whatever its status — a rejected post
+// was still written and reviewed, so it isn't a reason to write another.
+async function articleHasPosts(db: typeof DbClient, articleId: string): Promise<boolean> {
+  const rows = await db
+    .select({ id: contentItems.id })
+    .from(contentItems)
+    .where(eq(contentItems.articleId, articleId))
+    .limit(1);
+  return rows.length > 0;
+}
+
+// Diffs one Shopify article against the stored copy (see
+// decideSyncAction) and enqueues extraction only for an article that has
+// no posts yet (see shouldQueueExtraction). Shared by the daily poll cron
+// and scripts/seed-shopify-articles.ts; used to be shared with a webhook
+// receiver too, before confirming Shopify has no
 // webhook topic for blog articles at all (neither the GraphQL
 // WebhookSubscriptionTopic enum nor the classic REST webhooks endpoint
 // recognizes articles/create or articles/update as of API version
@@ -219,9 +245,11 @@ export async function syncArticleFromShopify(db: typeof DbClient, payload: Shopi
     return { status: "unchanged", articleId: existingId, extractionQueued: false };
   }
 
-  // "published" (went live, content unchanged from when it was drafted)
-  // or "updated" (already live, content actually changed) — both refresh
-  // the stored copy and enqueue extraction the same way.
+  // "published" (went live after being offline) or "updated" (already
+  // live, content actually changed) — both refresh the stored copy, so
+  // the title and link used at publish time stay right, but only an
+  // article without posts goes back to "new" and gets extracted.
+  const queueExtraction = shouldQueueExtraction(action, await articleHasPosts(db, existingId));
   await db
     .update(articles)
     .set({
@@ -232,12 +260,14 @@ export async function syncArticleFromShopify(db: typeof DbClient, payload: Shopi
       shopifyUpdatedAt: new Date(payload.updated_at),
       shopifyPublishedAt,
       contentHash,
-      status: "new",
+      ...(queueExtraction ? { status: "new" } : {}),
       fetchedAt: new Date(),
     })
     .where(eq(articles.id, existingId));
-  await enqueueJob(db, "extract_article", { articleId: existingId });
-  return { status: action, articleId: existingId, extractionQueued: true };
+  if (queueExtraction) {
+    await enqueueJob(db, "extract_article", { articleId: existingId });
+  }
+  return { status: action, articleId: existingId, extractionQueued: queueExtraction };
 }
 
 const SHOPIFY_ARTICLES_CURSOR_KEY = "shopify_articles";
